@@ -87,10 +87,18 @@ jobs:
           mkdir -p ~/.ssh
           printf '%s\n' "$SSH_KEY" > ~/.ssh/id_rsa
           chmod 600 ~/.ssh/id_rsa
-          scp -o StrictHostKeyChecking=no ./dist/api-*.jar ubuntu@$HOST:/home/ubuntu/threadops/app.jar
-          ssh -o StrictHostKeyChecking=no -o ServerAliveInterval=15 -o ServerAliveCountMax=8 ubuntu@$HOST '
+          echo "Uploading backend JAR to test server..."
+          scp -o BatchMode=yes -o StrictHostKeyChecking=accept-new -o ConnectTimeout=30 ./dist/api-*.jar ubuntu@$HOST:/home/ubuntu/threadops/app.jar
+          echo "Connecting to test server to restart backend..."
+          ssh -o BatchMode=yes -o StrictHostKeyChecking=accept-new -o ConnectTimeout=30 -o ServerAliveInterval=15 -o ServerAliveCountMax=8 ubuntu@$HOST '
+            set -e
             cd /home/ubuntu/threadops
-            sudo docker compose up -d --build
+            echo "Stopping old backend container to free up memory..."
+            sudo docker compose stop backend || true
+            echo "Building and starting new backend container..."
+            sudo docker compose up -d --build backend
+            echo "Pruning dangling images..."
+            sudo docker image prune -f
             echo "Waiting for backend to report healthy..."
             elapsed=0
             until sudo docker exec threadops-caddy wget -qO- http://backend:8080/actuator/health 2>/dev/null | grep -q "UP"; do
