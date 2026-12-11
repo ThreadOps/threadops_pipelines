@@ -18,6 +18,8 @@ jobs:
     name: 🔑 Add key (${{ matrix.server }})
     runs-on: ubuntu-latest
     timeout-minutes: 5
+    # The deploy jobs keep these secrets per environment; production asks for a reviewer's approval.
+    environment: ${{ matrix.server == 'test' && 'development' || 'production' }}
     strategy:
       fail-fast: false
       matrix:
