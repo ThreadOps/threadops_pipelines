@@ -277,10 +277,10 @@ jobs:
 
   deploy_backup:
     name: 🚀 Deploy Backup
-    needs: [find_latest_version, test_and_coverage, deploy_testing, build_push_image]
+    needs: [find_latest_version, test_and_coverage, deploy_testing, build_push_image, deploy_production]
     if: (github.event_name == 'workflow_dispatch' || github.event_name == 'repository_dispatch') && github.ref == 'refs/heads/main'
     runs-on: ubuntu-latest
-    timeout-minutes: 15
+    timeout-minutes: 25
     environment:
       name: production
     env:
@@ -310,8 +310,8 @@ jobs:
             echo "Waiting for backup backend to report healthy..."
             elapsed=0
             until sudo docker exec threadops-caddy wget -qO- http://backend:8080/actuator/health 2>/dev/null | grep -q "UP"; do
-              if [ $elapsed -ge 480 ]; then
-                echo "::error::Backup backend did not report UP within 480s."
+              if [ $elapsed -ge 900 ]; then
+                echo "::error::Backup backend did not report UP within 900s."
                 sudo docker logs --tail 50 threadops-backend
                 exit 1
               fi
