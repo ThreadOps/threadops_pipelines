@@ -212,10 +212,8 @@ jobs:
     needs: [find_latest_version, test_and_coverage, deploy_testing, build_push_image]
     if: (github.event_name == 'workflow_dispatch' || github.event_name == 'repository_dispatch') && github.ref == 'refs/heads/main'
     runs-on: ubuntu-latest
-    # Shared with every backend workflow: production and backup deploys queue, never overlap.
-    concurrency:
-      group: backend-production
-      cancel-in-progress: false
+    # No shared lock here: this job waits for approval, and a waiting job would hold the lock
+    # and block 1_Backend_Deploy_Prod_Direct.
     timeout-minutes: 45
     environment:
       name: production

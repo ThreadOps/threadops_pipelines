@@ -18,7 +18,7 @@ jobs:
     name: 🚀 Deploy Prod (direct)
     runs-on: ubuntu-latest
     timeout-minutes: 40
-    # Shared with every backend workflow: production and backup deploys queue, never overlap.
+    # Direct deploys queue on this lock (production, then backup); approval-gated pipelines stay off it.
     concurrency:
       group: backend-production
       cancel-in-progress: false
