@@ -33,11 +33,14 @@ jobs:
         with:
           repository: ThreadOps/threadops
           token: ${{ secrets.PRIVATE_REPO_TOKEN }}
+          fetch-depth: 0
           ref: ${{ inputs.ref }}
 
       - name: Resolve SHA
         id: resolve
-        run: echo "sha=$(git rev-parse HEAD)" >> "$GITHUB_OUTPUT"
+        run: |
+          echo "sha=$(git rev-parse HEAD)" >> "$GITHUB_OUTPUT"
+          echo "release_version=0.1.$(git rev-list --first-parent --count HEAD)" >> "$GITHUB_OUTPUT"
 
       - name: Setup Node.js
         uses: actions/setup-node@v4
@@ -48,6 +51,8 @@ jobs:
         working-directory: web
         env:
           VITE_API_URL: https://api.threadops.in/api/v1
+          VITE_BUILD_SHA: ${{ steps.resolve.outputs.sha }}
+          VITE_RELEASE_VERSION: ${{ steps.resolve.outputs.release_version }}
         run: |
           npm ci
           npm run build
@@ -69,5 +74,6 @@ jobs:
             echo "| Field | Value |"
             echo "| --- | --- |"
             echo "| SHA | \`${SHA}\` |"
+            echo "| Version | v${{ steps.resolve.outputs.release_version }} |"
             echo "| Target | Cloudflare Pages \`threadops-frontend\` |"
           } >> "$GITHUB_STEP_SUMMARY"

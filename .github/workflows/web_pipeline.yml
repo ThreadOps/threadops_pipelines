@@ -19,6 +19,7 @@ jobs:
     outputs:
       version: ${{ steps.get_version.outputs.version }}
       sha: ${{ steps.get_version.outputs.sha }}
+      release_version: ${{ steps.get_version.outputs.release_version }}
     steps:
       - name: Checkout Code
         uses: actions/checkout@v4
@@ -32,6 +33,7 @@ jobs:
         run: |
           SHA=$(git rev-parse HEAD)
           echo "sha=${SHA}" >> "$GITHUB_OUTPUT"
+          echo "release_version=0.1.$(git rev-list --first-parent --count HEAD)" >> "$GITHUB_OUTPUT"
           git fetch --tags || true
           VERSION=$(git describe --tags --always --dirty 2>/dev/null || echo "v1.0.0-${SHA:0:7}")
           echo "version=${VERSION}" >> "$GITHUB_OUTPUT"
@@ -283,6 +285,8 @@ jobs:
           VERCEL_ORG_ID: ${{ secrets.VERCEL_ORG_ID }}
           VERCEL_PROJECT_ID: ${{ secrets.VERCEL_PROJECT_ID }}
           VITE_API_URL: /api/v1
+          VITE_BUILD_SHA: ${{ needs.find_latest_version.outputs.sha }}
+          VITE_RELEASE_VERSION: ${{ needs.find_latest_version.outputs.release_version }}
       - name: Summary
         run: |
           {
@@ -324,6 +328,9 @@ jobs:
           target: prod
           push: true
           tags: ghcr.io/threadops/threadops-frontend:${{ needs.find_latest_version.outputs.sha }}
+          build-args: |
+            VITE_BUILD_SHA=${{ needs.find_latest_version.outputs.sha }}
+            VITE_RELEASE_VERSION=${{ needs.find_latest_version.outputs.release_version }}
           cache-from: type=gha
           cache-to: type=gha,mode=max
       - name: Summary
@@ -375,6 +382,8 @@ jobs:
         working-directory: web
         env:
           VITE_API_URL: https://api.threadops.in/api/v1
+          VITE_BUILD_SHA: ${{ needs.find_latest_version.outputs.sha }}
+          VITE_RELEASE_VERSION: ${{ needs.find_latest_version.outputs.release_version }}
         run: |
           npm ci
           npm run build
@@ -394,6 +403,7 @@ jobs:
             echo "| Field | Value |"
             echo "| --- | --- |"
             echo "| SHA | \`${SHA}\` |"
+            echo "| Version | v${{ needs.find_latest_version.outputs.release_version }} |"
             echo "| Target | Cloudflare Pages \`threadops-frontend\` |"
             echo "| Status | Successfully uploaded |"
           } >> "$GITHUB_STEP_SUMMARY"
