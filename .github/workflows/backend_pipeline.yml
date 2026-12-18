@@ -290,10 +290,16 @@ jobs:
           COOLIFY_BASE="${COOLIFY_WEBHOOK%%/api/v1/*}"
           elapsed=0
           while true; do
-            STATUS=$( { curl --silent --show-error --max-time 20 \
+            CODE=$(curl --silent --show-error --max-time 20 --output coolify-status.json --write-out '%{http_code}' \
               --header "Authorization: Bearer ${COOLIFY_TOKEN}" \
-              "${COOLIFY_BASE}/api/v1/deployments/${DEPLOYMENT_UUID}" || echo '{}'; } | jq -r '.status // "unknown"' 2>/dev/null || echo unknown)
-            echo "  Coolify status: ${STATUS} (${elapsed}s)"
+              "${COOLIFY_BASE}/api/v1/deployments/${DEPLOYMENT_UUID}" || echo 000)
+            if [ "$CODE" = 401 ] || [ "$CODE" = 403 ]; then
+              echo "::warning::The Coolify token cannot read deploy status (HTTP ${CODE}); give it the read permission. Waiting a fixed 240s instead."
+              sleep 240
+              break
+            fi
+            STATUS=$(jq -r '.status // "unknown"' coolify-status.json 2>/dev/null || echo unknown)
+            echo "  Coolify status: ${STATUS} (HTTP ${CODE}, ${elapsed}s)"
             case "$STATUS" in
               finished) echo "Production deploy finished after ${elapsed}s."; break ;;
               failed|cancelled*) echo "::error::Coolify deployment ${STATUS}. Backup not touched."; exit 1 ;;
