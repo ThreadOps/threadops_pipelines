@@ -209,7 +209,7 @@ jobs:
     needs: [find_latest_version, test_and_coverage, deploy_testing, build_push_image]
     if: (github.event_name == 'workflow_dispatch' || github.event_name == 'repository_dispatch') && github.ref == 'refs/heads/main'
     runs-on: ubuntu-latest
-    timeout-minutes: 10
+    timeout-minutes: 45
     environment:
       name: production
       url: https://${{ vars.PROD_DOMAIN || 'app.threadops.in' }}
@@ -220,6 +220,7 @@ jobs:
       BACKEND_REPO: ghcr.io/threadops/threadops-backend
       SHA: ${{ needs.find_latest_version.outputs.sha }}
       DOCKER_CLI_EXPERIMENTAL: enabled
+      BACKUP_SERVER_HOST: ${{ secrets.BACKUP_SERVER_HOST }}
     steps:
       - name: Set up Docker Buildx
         uses: docker/setup-buildx-action@v3
@@ -246,6 +247,7 @@ jobs:
           echo "### Promoting backend ${SHA} to production" >> "$GITHUB_STEP_SUMMARY"
 
       - name: Trigger Coolify deploy (Backend-PROD)
+        id: coolify
         env:
           COOLIFY_WEBHOOK: ${{ secrets.COOLIFY_WEBHOOK_BACKEND }}
           COOLIFY_TOKEN: ${{ secrets.COOLIFY_TOKEN }}
@@ -255,12 +257,47 @@ jobs:
             exit 1
           fi
           if [ -n "$COOLIFY_TOKEN" ]; then
-            curl --fail --silent --show-error --request POST "$COOLIFY_WEBHOOK" \
-              --header "Authorization: Bearer ${COOLIFY_TOKEN}"
+            RESPONSE=$(curl --fail --silent --show-error --request POST "$COOLIFY_WEBHOOK" \
+              --header "Authorization: Bearer ${COOLIFY_TOKEN}")
           else
-            curl --fail --silent --show-error --request POST "$COOLIFY_WEBHOOK"
+            RESPONSE=$(curl --fail --silent --show-error --request POST "$COOLIFY_WEBHOOK")
           fi
+          echo "Coolify response: ${RESPONSE}"
+          DEPLOYMENT_UUID=$(printf '%s' "$RESPONSE" | jq -r '.deployments[0].deployment_uuid // empty' 2>/dev/null || true)
+          echo "deployment_uuid=${DEPLOYMENT_UUID}" >> "$GITHUB_OUTPUT"
           echo "Coolify deployment triggered successfully."
+
+      # Backup must not restart while production is restarting, or the Cloudflare
+      # Worker has nowhere to fail over to. Wait for Coolify to finish first.
+      - name: Wait for Coolify deploy to finish (Backend-PROD)
+        env:
+          COOLIFY_WEBHOOK: ${{ secrets.COOLIFY_WEBHOOK_BACKEND }}
+          COOLIFY_TOKEN: ${{ secrets.COOLIFY_TOKEN }}
+          DEPLOYMENT_UUID: ${{ steps.coolify.outputs.deployment_uuid }}
+        run: |
+          if [ -z "$DEPLOYMENT_UUID" ] || [ -z "$COOLIFY_TOKEN" ]; then
+            echo "::warning::No Coolify deployment id or token; cannot poll status. Waiting a fixed 240s instead."
+            sleep 240
+            exit 0
+          fi
+          COOLIFY_BASE="${COOLIFY_WEBHOOK%%/api/v1/*}"
+          elapsed=0
+          while true; do
+            STATUS=$( { curl --silent --show-error --max-time 20 \
+              --header "Authorization: Bearer ${COOLIFY_TOKEN}" \
+              "${COOLIFY_BASE}/api/v1/deployments/${DEPLOYMENT_UUID}" || echo '{}'; } | jq -r '.status // "unknown"' 2>/dev/null || echo unknown)
+            echo "  Coolify status: ${STATUS} (${elapsed}s)"
+            case "$STATUS" in
+              finished) echo "Production deploy finished after ${elapsed}s."; break ;;
+              failed|cancelled*) echo "::error::Coolify deployment ${STATUS}. Backup not touched."; exit 1 ;;
+            esac
+            if [ $elapsed -ge 900 ]; then
+              echo "::error::Coolify deployment did not finish within 900s. Backup not touched."
+              exit 1
+            fi
+            sleep 10
+            elapsed=$((elapsed + 10))
+          done
 
       - name: Summary
         run: |
@@ -272,21 +309,11 @@ jobs:
             echo "| SHA | \`${SHA}\` |"
             echo "| Backend image | \`${BACKEND_REPO}:production\` (-> ${SHA}) |"
             echo "| Target resource | Coolify \`Backend-PROD\` |"
-            echo "| Status | Webhook triggered |"
+            echo "| Status | Deployed; backup deploy follows |"
           } >> "$GITHUB_STEP_SUMMARY"
 
-  deploy_backup:
-    name: 🚀 Deploy Backup
-    needs: [find_latest_version, test_and_coverage, deploy_testing, build_push_image, deploy_production]
-    if: (github.event_name == 'workflow_dispatch' || github.event_name == 'repository_dispatch') && github.ref == 'refs/heads/main'
-    runs-on: ubuntu-latest
-    timeout-minutes: 25
-    environment:
-      name: production
-    env:
-      BACKUP_SERVER_HOST: ${{ secrets.BACKUP_SERVER_HOST }}
-      SHA: ${{ needs.find_latest_version.outputs.sha }}
-    steps:
+      # Backup runs in this job (not its own) so one production approval covers both,
+      # and only after production is live. A backup failure never fails the release.
       - name: Download Backend JAR for Backup Standby
         if: env.BACKUP_SERVER_HOST != ''
         uses: actions/download-artifact@v4
@@ -295,7 +322,10 @@ jobs:
           path: ./dist-backup
 
       - name: Deploy JAR and verify health on Backup Standby Server
+        id: backup
         if: env.BACKUP_SERVER_HOST != ''
+        continue-on-error: true
+        timeout-minutes: 25
         env:
           SSH_KEY: ${{ secrets.OCI_SSH_KEY }}
           HOST: ${{ env.BACKUP_SERVER_HOST }}
@@ -322,13 +352,22 @@ jobs:
             echo "Backup backend is healthy after ${elapsed}s."
           '
 
-      - name: Summary
+      - name: Backup Summary
+        if: env.BACKUP_SERVER_HOST != ''
+        env:
+          BACKUP_OUTCOME: ${{ steps.backup.outcome }}
         run: |
+          if [ "$BACKUP_OUTCOME" = "success" ]; then
+            STATUS="Docker container rebuilt & healthy"
+          else
+            STATUS="⚠️ Backup deploy ${BACKUP_OUTCOME}; production is live, check the Oracle standby"
+            echo "::warning::Backup standby deploy ${BACKUP_OUTCOME}. Production is unaffected."
+          fi
           {
-            echo "### ✅ Backend Backup Deployed (Oracle Standby)"
+            echo "### Backend Backup (Oracle Standby)"
             echo ""
             echo "| Field | Value |"
             echo "| --- | --- |"
             echo "| SHA | \`${SHA}\` |"
-            echo "| Status | Docker container rebuilt & healthy |"
+            echo "| Status | ${STATUS} |"
           } >> "$GITHUB_STEP_SUMMARY"
