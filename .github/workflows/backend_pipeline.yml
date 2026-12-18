@@ -10,10 +10,6 @@ on:
     types: [deploy-backend-test]
   workflow_dispatch:
 
-concurrency:
-  group: backend-pipeline-test
-  cancel-in-progress: true
-
 jobs:
   find_latest_version:
     name: 🏷️ Find Latest Version
@@ -43,6 +39,10 @@ jobs:
     name: 🧪 Test & Coverage
     needs: find_latest_version
     runs-on: ubuntu-latest
+    # A newer run cancels this one only while it is still building or testing.
+    concurrency:
+      group: backend-pipeline-test
+      cancel-in-progress: true
     timeout-minutes: 30
     steps:
       - name: Checkout Code
@@ -97,6 +97,9 @@ jobs:
     needs: [find_latest_version, test_and_coverage]
     if: (github.event_name == 'workflow_dispatch' || github.event_name == 'repository_dispatch') && github.ref == 'refs/heads/main'
     runs-on: ubuntu-latest
+    concurrency:
+      group: backend-test-server
+      cancel-in-progress: false
     timeout-minutes: 15
     environment: development
     env:
@@ -209,6 +212,10 @@ jobs:
     needs: [find_latest_version, test_and_coverage, deploy_testing, build_push_image]
     if: (github.event_name == 'workflow_dispatch' || github.event_name == 'repository_dispatch') && github.ref == 'refs/heads/main'
     runs-on: ubuntu-latest
+    # Shared with every backend workflow: production and backup deploys queue, never overlap.
+    concurrency:
+      group: backend-production
+      cancel-in-progress: false
     timeout-minutes: 45
     environment:
       name: production

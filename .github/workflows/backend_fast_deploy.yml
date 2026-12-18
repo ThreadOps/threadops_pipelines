@@ -16,14 +16,14 @@ on:
         required: true
         default: 'main'
 
-concurrency:
-  group: backend-fast-deploy-${{ github.ref }}
-  cancel-in-progress: true
-
 jobs:
   find_version_and_package:
     name: 🏷️ Package Backend (Skip Tests)
     runs-on: ubuntu-latest
+    # A newer run cancels this one only while it is still building or testing.
+    concurrency:
+      group: backend-fast-deploy-${{ github.ref }}
+      cancel-in-progress: true
     outputs:
       version: ${{ steps.get_version.outputs.version }}
       sha: ${{ steps.get_version.outputs.sha }}
@@ -68,6 +68,9 @@ jobs:
     name: 🚀 Deploy Test (Direct)
     needs: find_version_and_package
     runs-on: ubuntu-latest
+    concurrency:
+      group: backend-test-server
+      cancel-in-progress: false
     timeout-minutes: 15
     environment: development
     env:
@@ -161,6 +164,10 @@ jobs:
     name: 🚀 Deploy Production
     needs: [find_version_and_package, deploy_testing, build_push_image]
     runs-on: ubuntu-latest
+    # Shared with every backend workflow: production and backup deploys queue, never overlap.
+    concurrency:
+      group: backend-production
+      cancel-in-progress: false
     timeout-minutes: 45
     environment:
       name: production
