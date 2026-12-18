@@ -211,8 +211,8 @@ jobs:
           mkdir -p ~/.ssh
           printf '%s\n' "$SSH_KEY" > ~/.ssh/id_rsa
           chmod 600 ~/.ssh/id_rsa
-          scp -o StrictHostKeyChecking=no ./app.jar ubuntu@$HOST:/home/ubuntu/threadops/app.jar
-          ssh -o StrictHostKeyChecking=no -o ServerAliveInterval=15 -o ServerAliveCountMax=8 ubuntu@$HOST '
+          scp -o StrictHostKeyChecking=no ./app.jar "ubuntu@${HOST}":/home/ubuntu/threadops/app.jar
+          ssh -o StrictHostKeyChecking=no -o ServerAliveInterval=15 -o ServerAliveCountMax=8 "ubuntu@${HOST}" '
             cd /home/ubuntu/threadops
             sudo docker compose up -d --build
             echo "Waiting for backup backend to report healthy..."

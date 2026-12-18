@@ -91,9 +91,9 @@ jobs:
           printf '%s\n' "$SSH_KEY" > ~/.ssh/id_rsa
           chmod 600 ~/.ssh/id_rsa
           echo "Uploading backend JAR to test server..."
-          scp -o BatchMode=yes -o StrictHostKeyChecking=accept-new -o ConnectTimeout=30 ./dist/api-*.jar ubuntu@$HOST:/home/ubuntu/threadops/app.jar
+          scp -o BatchMode=yes -o StrictHostKeyChecking=accept-new -o ConnectTimeout=30 ./dist/api-*.jar "ubuntu@${HOST}":/home/ubuntu/threadops/app.jar
           echo "Connecting to test server to restart backend..."
-          ssh -o BatchMode=yes -o StrictHostKeyChecking=accept-new -o ConnectTimeout=30 -o ServerAliveInterval=15 -o ServerAliveCountMax=8 ubuntu@$HOST '
+          ssh -o BatchMode=yes -o StrictHostKeyChecking=accept-new -o ConnectTimeout=30 -o ServerAliveInterval=15 -o ServerAliveCountMax=8 "ubuntu@${HOST}" '
             set -e
             cd /home/ubuntu/threadops
             echo "Stopping old backend container to free up memory..."
@@ -292,8 +292,8 @@ jobs:
           mkdir -p ~/.ssh
           printf '%s\n' "$SSH_KEY" > ~/.ssh/id_rsa
           chmod 600 ~/.ssh/id_rsa
-          scp -o StrictHostKeyChecking=no ./dist-backup/api-*.jar ubuntu@$HOST:/home/ubuntu/threadops/app.jar
-          ssh -o StrictHostKeyChecking=no -o ServerAliveInterval=15 -o ServerAliveCountMax=8 ubuntu@$HOST '
+          scp -o StrictHostKeyChecking=no ./dist-backup/api-*.jar "ubuntu@${HOST}":/home/ubuntu/threadops/app.jar
+          ssh -o StrictHostKeyChecking=no -o ServerAliveInterval=15 -o ServerAliveCountMax=8 "ubuntu@${HOST}" '
             cd /home/ubuntu/threadops
             sudo docker compose up -d --build
             echo "Waiting for backup backend to report healthy..."
