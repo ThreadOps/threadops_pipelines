@@ -149,6 +149,18 @@ jobs:
     env:
       SHA: ${{ needs.find_version.outputs.sha }}
     steps:
+      # The build below calls the API on the app's own address, so a missing Cloudflare Worker route
+      # (app.threadops.in/api/v1/* -> threadops-failover) must stop the release, not break the app.
+      - name: Check the API answers on the app address
+        env:
+          HEALTH_URL: https://${{ vars.PROD_DOMAIN || 'app.threadops.in' }}/api/v1/health/live
+        run: |
+          headers="$(curl -sS --max-time 20 --retry 3 -o /dev/null -D - "$HEALTH_URL")"
+          if ! grep -qi '^x-threadops-origin:' <<< "$headers"; then
+            echo "::error::$HEALTH_URL is not answered by the threadops-failover Worker. Check its route before releasing."
+            exit 1
+          fi
+
       - name: Checkout Code
         uses: actions/checkout@v4
         with:
@@ -164,7 +176,7 @@ jobs:
       - name: Build Frontend
         working-directory: web
         env:
-          VITE_API_URL: https://api.threadops.in/api/v1
+          VITE_API_URL: /api/v1
           VITE_BUILD_SHA: ${{ needs.find_version.outputs.sha }}
           VITE_RELEASE_VERSION: ${{ needs.find_version.outputs.release_version }}
         run: |
