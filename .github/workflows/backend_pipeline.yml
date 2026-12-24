@@ -325,12 +325,16 @@ jobs:
 
       # Backup runs in this job (not its own) so one production approval covers both,
       # and only after production is live. A backup failure never fails the release.
-      - name: Download Backend JAR for Backup Standby
+      # The JAR comes from the published image, not the run's artifact: approval can arrive after
+      # the artifact has expired.
+      - name: Take Backend JAR for Backup Standby from the image
         if: env.BACKUP_SERVER_HOST != ''
-        uses: actions/download-artifact@v4
-        with:
-          name: backend-jar
-          path: ./dist-backup
+        continue-on-error: true
+        run: |
+          mkdir -p ./dist-backup
+          container=$(docker create "${BACKEND_REPO}:${SHA}")
+          docker cp "${container}:/app/app.jar" "./dist-backup/api-${SHA}.jar"
+          docker rm "${container}" > /dev/null
 
       - name: Deploy JAR and verify health on Backup Standby Server
         id: backup
