@@ -183,12 +183,71 @@ jobs:
           npm ci
           npm run build
 
+      - name: Restore previous hashed assets
+        uses: actions/cache/restore@v4
+        with:
+          path: .prev-web-assets
+          key: web-prod-assets-${{ env.SHA }}-${{ github.run_id }}
+          restore-keys: |
+            web-prod-assets-
+
+      - name: Retain previous release hashed assets
+        run: |
+          rm -rf .fresh-web-assets
+          mkdir -p .fresh-web-assets
+          cp -a web/dist/assets/. .fresh-web-assets/
+          if [ -d .prev-web-assets ]; then
+            while IFS= read -r -d '' src; do
+              rel="${src#.prev-web-assets/}"
+              dest="web/dist/assets/${rel}"
+              if [ ! -e "$dest" ]; then
+                mkdir -p "$(dirname "$dest")"
+                cp -p "$src" "$dest"
+              fi
+            done < <(find .prev-web-assets -type f -print0)
+          fi
+
       - name: Deploy to Cloudflare Pages
         uses: cloudflare/wrangler-action@v3
         with:
           apiToken: ${{ secrets.CLOUDFLARE_API_TOKEN }}
           accountId: ${{ secrets.CLOUDFLARE_ACCOUNT_ID }}
-          command: pages deploy web/dist --project-name=threadops-frontend --branch=main --commit-hash=${{ env.SHA }}
+          workingDirectory: web
+          command: pages deploy dist --project-name=threadops-frontend --branch=main --commit-hash=${{ env.SHA }}
+
+      - name: Purge Cloudflare cache for app host
+        env:
+          CF_ZONE_ID: ${{ secrets.CLOUDFLARE_ZONE_ID || vars.CLOUDFLARE_ZONE_ID }}
+          CF_PURGE_TOKEN: ${{ secrets.CLOUDFLARE_PURGE_TOKEN || secrets.CLOUDFLARE_API_TOKEN }}
+          PROD_DOMAIN: ${{ vars.PROD_DOMAIN || 'app.threadops.in' }}
+        run: |
+          if [ -z "$CF_ZONE_ID" ] || [ -z "$CF_PURGE_TOKEN" ]; then
+            echo "::warning::CLOUDFLARE_ZONE_ID or purge token not configured; skipping cache purge."
+            exit 0
+          fi
+          response="$(curl -sS -w '\n%{http_code}' -X POST \
+            "https://api.cloudflare.com/client/v4/zones/${CF_ZONE_ID}/purge_cache" \
+            -H "Authorization: Bearer ${CF_PURGE_TOKEN}" \
+            -H "Content-Type: application/json" \
+            --data '{"purge_everything":true}')"
+          code="$(printf '%s\n' "$response" | tail -n1)"
+          body="$(printf '%s\n' "$response" | sed '$d')"
+          if [ "$code" -lt 200 ] || [ "$code" -ge 300 ] || ! jq -e '.success == true' <<< "$body" >/dev/null; then
+            echo "::error::Cloudflare cache purge failed (HTTP ${code}): ${body}"
+            exit 1
+          fi
+          echo "Purged Cloudflare edge cache for zone ${CF_ZONE_ID} (${PROD_DOMAIN})."
+
+      - name: Stage fresh hashed assets for next deploy
+        run: |
+          rm -rf .prev-web-assets
+          mv .fresh-web-assets .prev-web-assets
+
+      - name: Save fresh hashed assets
+        uses: actions/cache/save@v4
+        with:
+          path: .prev-web-assets
+          key: web-prod-assets-${{ env.SHA }}-${{ github.run_id }}
 
       - name: Summary
         run: |
