@@ -1407,6 +1407,38 @@ jobs:
           echo "Purged Cloudflare edge cache for zone ${CF_ZONE_ID} (${PROD_DOMAIN})."
           echo "status=purged" >> "$GITHUB_OUTPUT"
 
+      - name: Summary
+        env:
+          PROD_DOMAIN: ${{ vars.PROD_DOMAIN || 'app.threadops.in' }}
+          PURGE_STATUS: ${{ steps.purge.outputs.status }}
+        run: |
+          {
+            echo "### Cloudflare Edge Cache Purge"
+            echo ""
+            echo "| Field | Value |"
+            echo "| --- | --- |"
+            echo "| Host | \`${PROD_DOMAIN}\` |"
+            echo "| SHA | \`${SHA}\` |"
+            echo "| Purge Status | ${PURGE_STATUS} |"
+            echo "| Next | Smoke Test Live Site |"
+          } >> "$GITHUB_STEP_SUMMARY"
+
+  # Separate job so the run graph shows Pages upload, cache purge, and live asset verification
+  # independently (and you can re-run just the smoke test without re-purging the zone).
+  smoke_test_frontend:
+    name: ✅ Smoke Test Live Site
+    needs: [detect_frontend_changes, purge_cloudflare_cache]
+    if: needs.detect_frontend_changes.outputs.changed == 'true'
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    environment:
+      name: production-direct
+      url: https://${{ vars.PROD_DOMAIN || 'app.threadops.in' }}
+    permissions:
+      contents: read
+    env:
+      SHA: ${{ needs.detect_frontend_changes.outputs.sha }}
+    steps:
       # Prevents a repeat of the 2026-12-30 cache-poisoning incident where /assets/*.js
       # served text/html from Cloudflare edge cache.
       - name: Smoke test live HTML and /assets/* MIME types
@@ -1480,16 +1512,14 @@ jobs:
       - name: Summary
         env:
           PROD_DOMAIN: ${{ vars.PROD_DOMAIN || 'app.threadops.in' }}
-          PURGE_STATUS: ${{ steps.purge.outputs.status }}
           SMOKE_STATUS: ${{ steps.smoke.outputs.smoke_status }}
         run: |
           {
-            echo "### Cloudflare Edge Cache Purge"
+            echo "### Live Site Asset Smoke Test"
             echo ""
             echo "| Field | Value |"
             echo "| --- | --- |"
             echo "| Host | \`${PROD_DOMAIN}\` |"
             echo "| SHA | \`${SHA}\` |"
-            echo "| Purge Status | ${PURGE_STATUS} |"
             echo "| Asset Smoke Test | ${SMOKE_STATUS} |"
           } >> "$GITHUB_STEP_SUMMARY"
