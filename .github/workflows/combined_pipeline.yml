@@ -130,7 +130,13 @@ jobs:
   frontend_prod:
     name: 🚀 Frontend Prod
     needs: [frontend_ci_and_test, approve_production]
-    if: needs.frontend_ci_and_test.outputs.changed == 'true'
+    # Explicit !cancelled() + result checks prevent GitHub's implicit success() from skipping
+    # this job when the backend lane was legitimately skipped on a frontend-only run.
+    if: >-
+      !cancelled()
+      && needs.frontend_ci_and_test.result == 'success'
+      && needs.frontend_ci_and_test.outputs.changed == 'true'
+      && needs.approve_production.result == 'success'
     uses: ./.github/workflows/_reusable_frontend_prod.yml
     with:
       sha: ${{ needs.frontend_ci_and_test.outputs.sha }}
@@ -144,7 +150,13 @@ jobs:
   backend_prod:
     name: 🚀 Backend Prod
     needs: [backend_ci_and_test, approve_production]
-    if: needs.backend_ci_and_test.outputs.changed == 'true'
+    # Explicit !cancelled() + result checks prevent GitHub's implicit success() from skipping
+    # this job when the frontend lane was legitimately skipped on a backend-only run.
+    if: >-
+      !cancelled()
+      && needs.backend_ci_and_test.result == 'success'
+      && needs.backend_ci_and_test.outputs.changed == 'true'
+      && needs.approve_production.result == 'success'
     uses: ./.github/workflows/_reusable_backend_prod.yml
     with:
       sha: ${{ needs.backend_ci_and_test.outputs.sha }}
