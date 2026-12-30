@@ -10,6 +10,12 @@ on:
   repository_dispatch:
     types: [deploy-frontend-test]
   workflow_dispatch:
+    inputs:
+      deploy_test:
+        description: 'Deploy to Vercel test server (optional, never blocks production)'
+        type: boolean
+        required: false
+        default: true
 
 
 jobs:
@@ -248,12 +254,16 @@ jobs:
 
 
   deploy_testing:
-    name: 🚀 Deploy Test
+    name: 🚀 Deploy Test (optional)
     needs: [find_latest_version, lint, unit_test] # e2e_journey dropped while it's commented out above
-    if: (github.event_name == 'workflow_dispatch' || github.event_name == 'repository_dispatch') && github.ref == 'refs/heads/main'
+    if: (github.event_name == 'repository_dispatch' || (github.event_name == 'workflow_dispatch' && inputs.deploy_test != false)) && github.ref == 'refs/heads/main'
     runs-on: ubuntu-latest
+    # Optional and non-blocking: failures never block production approval.
+    continue-on-error: true
     timeout-minutes: 15
     environment: development
+    outputs:
+      result: ${{ steps.report.outputs.result }}
     steps:
       - name: Checkout Code
         uses: actions/checkout@v4
@@ -263,18 +273,20 @@ jobs:
           fetch-depth: 0
           ref: ${{ needs.find_latest_version.outputs.sha }}
       - name: Deploy Frontend to Vercel (Test Environment)
+        id: deploy
+        continue-on-error: true
         working-directory: ./web
         run: |
           if [ -z "$VERCEL_TOKEN" ]; then
-            echo "::error::Secret VERCEL_TOKEN is not set in GitHub Environment 'development'."
+            echo "::warning::Secret VERCEL_TOKEN is not set in GitHub Environment 'development'."
             exit 1
           fi
           if [ -z "$VERCEL_ORG_ID" ]; then
-            echo "::error::Secret VERCEL_ORG_ID is not set in GitHub Environment 'development'."
+            echo "::warning::Secret VERCEL_ORG_ID is not set in GitHub Environment 'development'."
             exit 1
           fi
           if [ -z "$VERCEL_PROJECT_ID" ]; then
-            echo "::error::Secret VERCEL_PROJECT_ID is not set in GitHub Environment 'development'."
+            echo "::warning::Secret VERCEL_PROJECT_ID is not set in GitHub Environment 'development'."
             exit 1
           fi
           npx vercel pull --yes --environment=production --token="$VERCEL_TOKEN"
@@ -287,14 +299,28 @@ jobs:
           VITE_API_URL: /api/v1
           VITE_BUILD_SHA: ${{ needs.find_latest_version.outputs.sha }}
           VITE_RELEASE_VERSION: ${{ needs.find_latest_version.outputs.release_version }}
-      - name: Summary
+      - name: Report test server status
+        id: report
+        if: always()
+        env:
+          OUTCOME: ${{ steps.deploy.outcome }}
         run: |
+          if [ "$OUTCOME" = "success" ]; then
+            echo "OK"
+            echo "result=OK" >> "$GITHUB_OUTPUT"
+            STATUS="OK"
+          else
+            echo "::warning::Frontend test server deploy ${OUTCOME} (optional, non-blocking). Production approval is unaffected."
+            echo "result=FAILED (${OUTCOME})" >> "$GITHUB_OUTPUT"
+            STATUS="⚠️ ${OUTCOME} (non-blocking — prod unaffected)"
+          fi
           {
-            echo "### Web Environment Deployed to Testing"
+            echo "### Web Environment Deployed to Testing (Optional)"
             echo ""
-            echo "| Service | URL |"
+            echo "| Service | Value |"
             echo "| --- | --- |"
             echo "| Frontend URL (Vercel) | https://test1.threadops.in |"
+            echo "| Status | ${STATUS} |"
           } >> "$GITHUB_STEP_SUMMARY"
 
   build_push_image:
@@ -346,7 +372,7 @@ jobs:
 
   deploy_prod:
     name: 🚀 Deploy Prod
-    needs: [find_latest_version, build_push_image, deploy_testing]
+    needs: [find_latest_version, build_push_image]
     if: (github.event_name == 'workflow_dispatch' || github.event_name == 'repository_dispatch') && github.ref == 'refs/heads/main'
     runs-on: ubuntu-latest
     timeout-minutes: 10

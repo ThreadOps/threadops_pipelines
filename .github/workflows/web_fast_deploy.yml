@@ -15,6 +15,11 @@ on:
         description: 'ThreadOps branch, tag or commit SHA to deploy'
         required: true
         default: 'main'
+      deploy_test:
+        description: 'Deploy to Vercel test server (optional, never blocks production)'
+        type: boolean
+        required: false
+        default: true
 
 concurrency:
   group: frontend-fast-deploy-${{ github.ref }}
@@ -49,11 +54,16 @@ jobs:
           echo "Latest Version: ${VERSION}"
 
   deploy_testing:
-    name: 🚀 Deploy Test (Vercel)
+    name: 🚀 Deploy Test (Vercel, optional)
     needs: find_version
+    if: inputs.deploy_test != false
     runs-on: ubuntu-latest
+    # Optional and non-blocking: failures never block production approval.
+    continue-on-error: true
     timeout-minutes: 15
     environment: development
+    outputs:
+      result: ${{ steps.report.outputs.result }}
     steps:
       - name: Checkout Code
         uses: actions/checkout@v4
@@ -64,18 +74,20 @@ jobs:
           ref: ${{ needs.find_version.outputs.sha }}
 
       - name: Deploy Frontend to Vercel (Test Environment)
+        id: deploy
+        continue-on-error: true
         working-directory: ./web
         run: |
           if [ -z "$VERCEL_TOKEN" ]; then
-            echo "::error::Secret VERCEL_TOKEN is not set in GitHub Environment 'development'."
+            echo "::warning::Secret VERCEL_TOKEN is not set in GitHub Environment 'development'."
             exit 1
           fi
           if [ -z "$VERCEL_ORG_ID" ]; then
-            echo "::error::Secret VERCEL_ORG_ID is not set in GitHub Environment 'development'."
+            echo "::warning::Secret VERCEL_ORG_ID is not set in GitHub Environment 'development'."
             exit 1
           fi
           if [ -z "$VERCEL_PROJECT_ID" ]; then
-            echo "::error::Secret VERCEL_PROJECT_ID is not set in GitHub Environment 'development'."
+            echo "::warning::Secret VERCEL_PROJECT_ID is not set in GitHub Environment 'development'."
             exit 1
           fi
           npx vercel pull --yes --environment=production --token="$VERCEL_TOKEN"
@@ -89,19 +101,33 @@ jobs:
           VITE_BUILD_SHA: ${{ needs.find_version.outputs.sha }}
           VITE_RELEASE_VERSION: ${{ needs.find_version.outputs.release_version }}
 
-      - name: Summary
+      - name: Report test server status
+        id: report
+        if: always()
+        env:
+          OUTCOME: ${{ steps.deploy.outcome }}
         run: |
+          if [ "$OUTCOME" = "success" ]; then
+            echo "OK"
+            echo "result=OK" >> "$GITHUB_OUTPUT"
+            STATUS="OK"
+          else
+            echo "::warning::Frontend test server deploy ${OUTCOME} (optional, non-blocking). Production approval is unaffected."
+            echo "result=FAILED (${OUTCOME})" >> "$GITHUB_OUTPUT"
+            STATUS="⚠️ ${OUTCOME} (non-blocking — prod unaffected)"
+          fi
           {
-            echo "### 🚀 Frontend Test Environment Deployed"
+            echo "### 🚀 Frontend Test Environment (Optional)"
             echo ""
-            echo "| Service | URL |"
+            echo "| Field | Value |"
             echo "| --- | --- |"
             echo "| Frontend URL (Vercel) | https://test1.threadops.in |"
+            echo "| Status | ${STATUS} |"
           } >> "$GITHUB_STEP_SUMMARY"
 
   build_push_image:
     name: 📦 Docker Image
-    needs: [find_version, deploy_testing]
+    needs: find_version
     runs-on: ubuntu-latest
     timeout-minutes: 20
     permissions:
@@ -137,7 +163,7 @@ jobs:
 
   deploy_production:
     name: 🚀 Deploy Production (Cloudflare Pages)
-    needs: [find_version, deploy_testing, build_push_image]
+    needs: [find_version, build_push_image]
     runs-on: ubuntu-latest
     timeout-minutes: 10
     environment:

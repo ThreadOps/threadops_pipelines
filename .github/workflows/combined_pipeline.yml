@@ -30,6 +30,11 @@ on:
           - frontend
           - backend
           - auto
+      deploy_test:
+        description: 'Deploy to test servers (optional, never blocks production)'
+        type: boolean
+        required: false
+        default: true
 
 permissions:
   contents: read
@@ -72,6 +77,39 @@ jobs:
       payload_before: ${{ github.event.client_payload.before || '' }}
       payload_fe: ${{ github.event.client_payload.frontend_changed || '' }}
       payload_be: ${{ github.event.client_payload.backend_changed || '' }}
+    secrets: inherit
+
+  # ---------------------------------------------------------------------------
+  # Optional, non-blocking test server deploys (never block approval/production)
+  # ---------------------------------------------------------------------------
+
+  frontend_deploy_test:
+    name: 🚀 Frontend Deploy Test (optional)
+    needs: frontend_ci_and_test
+    if: >-
+      !cancelled()
+      && (github.event_name != 'workflow_dispatch' || inputs.deploy_test != false)
+      && needs.frontend_ci_and_test.result == 'success'
+      && needs.frontend_ci_and_test.outputs.changed == 'true'
+      && (github.event_name == 'workflow_dispatch' || needs.frontend_ci_and_test.outputs.is_main == 'true')
+    uses: ./.github/workflows/_reusable_frontend_deploy_test.yml
+    with:
+      sha: ${{ needs.frontend_ci_and_test.outputs.sha }}
+      release_version: ${{ needs.frontend_ci_and_test.outputs.release_version }}
+    secrets: inherit
+
+  backend_deploy_test:
+    name: 🚀 Backend Deploy Test (optional)
+    needs: backend_ci_and_test
+    if: >-
+      !cancelled()
+      && (github.event_name != 'workflow_dispatch' || inputs.deploy_test != false)
+      && needs.backend_ci_and_test.result == 'success'
+      && needs.backend_ci_and_test.outputs.changed == 'true'
+      && (github.event_name == 'workflow_dispatch' || needs.backend_ci_and_test.outputs.is_main == 'true')
+    uses: ./.github/workflows/_reusable_backend_deploy_test.yml
+    with:
+      artifact_name: combined-be-jar
     secrets: inherit
 
   # ---------------------------------------------------------------------------

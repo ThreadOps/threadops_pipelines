@@ -1,0 +1,98 @@
+name: _Reusable_Backend_Deploy_Test
+
+on:
+  workflow_call:
+    inputs:
+      artifact_name:
+        type: string
+        required: true
+
+permissions:
+  contents: read
+
+jobs:
+  deploy_testing:
+    name: 🚀 Deploy Test (Oracle, optional)
+    runs-on: ubuntu-latest
+    # Optional and non-blocking: slow/failed test VM deploys never block production approval.
+    continue-on-error: true
+    concurrency:
+      group: backend-test-server
+      cancel-in-progress: false
+    timeout-minutes: 15
+    environment: development
+    outputs:
+      result: ${{ steps.report.outputs.result }}
+    env:
+      TESTING_HEALTH_URL: https://test-api.threadops.in/actuator/health
+    steps:
+      - name: Download Backend JAR
+        id: download
+        continue-on-error: true
+        uses: actions/download-artifact@v4
+        with:
+          name: ${{ inputs.artifact_name }}
+          path: ./dist
+
+      - name: Deploy JAR and verify health on Test Server
+        id: deploy
+        if: steps.download.outcome == 'success'
+        continue-on-error: true
+        env:
+          SSH_KEY: ${{ secrets.OCI_SSH_KEY }}
+          HOST: ${{ secrets.TEST_SERVER_HOST }}
+        run: |
+          mkdir -p ~/.ssh
+          printf '%s\n' "$SSH_KEY" > ~/.ssh/id_rsa
+          chmod 600 ~/.ssh/id_rsa
+          echo "Uploading backend JAR to test server..."
+          scp -o BatchMode=yes -o StrictHostKeyChecking=accept-new -o ConnectTimeout=30 ./dist/api-*.jar "ubuntu@${HOST}":/home/ubuntu/threadops/app.jar
+          echo "Connecting to test server to restart backend..."
+          ssh -o BatchMode=yes -o StrictHostKeyChecking=accept-new -o ConnectTimeout=30 -o ServerAliveInterval=15 -o ServerAliveCountMax=8 "ubuntu@${HOST}" '
+            set -e
+            cd /home/ubuntu/threadops
+            echo "Stopping old backend container to free up memory..."
+            sudo docker compose stop backend || true
+            echo "Building and starting new backend container..."
+            sudo docker compose up -d --build backend
+            echo "Pruning dangling images..."
+            sudo docker image prune -f
+            echo "Waiting for backend to report healthy..."
+            elapsed=0
+            until sudo docker exec threadops-caddy wget -qO- http://backend:8080/actuator/health 2>/dev/null | grep -q "UP"; do
+              if [ $elapsed -ge 480 ]; then
+                echo "::error::Backend did not report UP within 480s."
+                sudo docker logs --tail 50 threadops-backend
+                exit 1
+              fi
+              sleep 10
+              elapsed=$((elapsed + 10))
+              echo "  still starting... ${elapsed}s"
+            done
+            echo "Backend is healthy after ${elapsed}s."
+          '
+
+      - name: Report test server status
+        id: report
+        if: always()
+        env:
+          DL_OUTCOME: ${{ steps.download.outcome }}
+          OUTCOME: ${{ steps.deploy.outcome }}
+        run: |
+          if [ "$DL_OUTCOME" = "success" ] && [ "$OUTCOME" = "success" ]; then
+            echo "OK"
+            echo "result=OK" >> "$GITHUB_OUTPUT"
+            STATUS="OK"
+          else
+            echo "::warning::Backend test server deploy did not complete (download=${DL_OUTCOME}, deploy=${OUTCOME}; optional, non-blocking). Production approval is unaffected."
+            echo "result=FAILED (download=${DL_OUTCOME}, deploy=${OUTCOME})" >> "$GITHUB_OUTPUT"
+            STATUS="⚠️ download=${DL_OUTCOME}, deploy=${OUTCOME} (non-blocking — prod unaffected)"
+          fi
+          {
+            echo "### Backend Testing Environment (Optional)"
+            echo ""
+            echo "| Field | Value |"
+            echo "| --- | --- |"
+            echo "| Backend URL | https://test-api.threadops.in |"
+            echo "| Status | ${STATUS} |"
+          } >> "$GITHUB_STEP_SUMMARY"

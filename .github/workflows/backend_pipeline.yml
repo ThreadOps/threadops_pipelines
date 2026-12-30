@@ -9,6 +9,12 @@ on:
   repository_dispatch:
     types: [deploy-backend-test]
   workflow_dispatch:
+    inputs:
+      deploy_test:
+        description: 'Deploy to Oracle test server (optional, never blocks production)'
+        type: boolean
+        required: false
+        default: true
 
 jobs:
   find_latest_version:
@@ -190,15 +196,19 @@ jobs:
           retention-days: 1
 
   deploy_testing:
-    name: 🚀 Deploy Test
+    name: 🚀 Deploy Test (optional)
     needs: [find_latest_version, test_and_coverage]
-    if: (github.event_name == 'workflow_dispatch' || github.event_name == 'repository_dispatch') && github.ref == 'refs/heads/main'
+    if: (github.event_name == 'repository_dispatch' || (github.event_name == 'workflow_dispatch' && inputs.deploy_test != false)) && github.ref == 'refs/heads/main'
     runs-on: ubuntu-latest
+    # Optional and non-blocking: slow/failed test VM deploys never block production approval.
+    continue-on-error: true
     concurrency:
       group: backend-test-server
       cancel-in-progress: false
     timeout-minutes: 15
     environment: development
+    outputs:
+      result: ${{ steps.report.outputs.result }}
     env:
       TESTING_HEALTH_URL: https://test-api.threadops.in/actuator/health
     steps:
@@ -210,12 +220,17 @@ jobs:
           ref: ${{ needs.find_latest_version.outputs.sha }}
 
       - name: Download Backend JAR
+        id: download
+        continue-on-error: true
         uses: actions/download-artifact@v4
         with:
           name: backend-jar
           path: ./dist
 
       - name: Deploy JAR and verify health on Test Server
+        id: deploy
+        if: steps.download.outcome == 'success'
+        continue-on-error: true
         env:
           SSH_KEY: ${{ secrets.OCI_SSH_KEY }}
           HOST: ${{ secrets.TEST_SERVER_HOST }}
@@ -250,14 +265,29 @@ jobs:
             echo "Backend is healthy after ${elapsed}s."
           '
 
-      - name: Summary
+      - name: Report test server status
+        id: report
+        if: always()
+        env:
+          DL_OUTCOME: ${{ steps.download.outcome }}
+          OUTCOME: ${{ steps.deploy.outcome }}
         run: |
+          if [ "$DL_OUTCOME" = "success" ] && [ "$OUTCOME" = "success" ]; then
+            echo "OK"
+            echo "result=OK" >> "$GITHUB_OUTPUT"
+            STATUS="OK"
+          else
+            echo "::warning::Backend test server deploy did not complete (download=${DL_OUTCOME}, deploy=${OUTCOME}; optional, non-blocking). Production approval is unaffected."
+            echo "result=FAILED (download=${DL_OUTCOME}, deploy=${OUTCOME})" >> "$GITHUB_OUTPUT"
+            STATUS="⚠️ download=${DL_OUTCOME}, deploy=${OUTCOME} (non-blocking — prod unaffected)"
+          fi
           {
-            echo "### Backend Testing Environment Deployed"
+            echo "### Backend Testing Environment (Optional)"
             echo ""
-            echo "| Service | URL |"
+            echo "| Field | Value |"
             echo "| --- | --- |"
             echo "| Backend URL | https://test-api.threadops.in |"
+            echo "| Status | ${STATUS} |"
           } >> "$GITHUB_STEP_SUMMARY"
 
   build_push_image:
@@ -306,7 +336,7 @@ jobs:
 
   deploy_production:
     name: 🚀 Deploy Production
-    needs: [find_latest_version, test_and_coverage, deploy_testing, build_push_image]
+    needs: [find_latest_version, test_and_coverage, build_push_image]
     if: (github.event_name == 'workflow_dispatch' || github.event_name == 'repository_dispatch') && github.ref == 'refs/heads/main'
     runs-on: ubuntu-latest
     # No shared lock here: this job waits for approval, and a waiting job would hold the lock

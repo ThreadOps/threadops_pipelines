@@ -25,6 +25,11 @@ on:
         options:
           - frontend
           - auto
+      deploy_test:
+        description: 'Deploy to Vercel test server (optional, never blocks production)'
+        type: boolean
+        required: false
+        default: true
 
 permissions:
   contents: read
@@ -42,6 +47,21 @@ jobs:
       payload_before: ${{ github.event.client_payload.before || '' }}
       payload_fe: ${{ github.event.client_payload.frontend_changed || '' }}
       payload_be: ${{ github.event.client_payload.backend_changed || '' }}
+    secrets: inherit
+
+  deploy_test:
+    name: 🚀 Frontend Deploy Test (optional)
+    needs: ci_and_test
+    if: >-
+      !cancelled()
+      && (github.event_name != 'workflow_dispatch' || inputs.deploy_test != false)
+      && needs.ci_and_test.result == 'success'
+      && needs.ci_and_test.outputs.changed == 'true'
+      && (github.event_name == 'workflow_dispatch' || needs.ci_and_test.outputs.is_main == 'true')
+    uses: ./.github/workflows/_reusable_frontend_deploy_test.yml
+    with:
+      sha: ${{ needs.ci_and_test.outputs.sha }}
+      release_version: ${{ needs.ci_and_test.outputs.release_version }}
     secrets: inherit
 
   approve_production:
