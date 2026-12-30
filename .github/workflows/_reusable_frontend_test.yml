@@ -1,0 +1,541 @@
+name: _Reusable_Frontend_Test
+
+on:
+  workflow_call:
+    inputs:
+      ref:
+        type: string
+        required: true
+      scope:
+        type: string
+        required: false
+        default: auto
+      event_name:
+        type: string
+        required: true
+      event_action:
+        type: string
+        required: false
+        default: ''
+      payload_ref:
+        type: string
+        required: false
+        default: ''
+      payload_before:
+        type: string
+        required: false
+        default: ''
+      payload_fe:
+        type: string
+        required: false
+        default: ''
+      payload_be:
+        type: string
+        required: false
+        default: ''
+    outputs:
+      sha:
+        description: Resolved ThreadOps commit SHA
+        value: ${{ jobs.detect.outputs.sha }}
+      version:
+        description: Resolved git describe version
+        value: ${{ jobs.detect.outputs.version }}
+      release_version:
+        description: Numeric 0.1.<count> release version
+        value: ${{ jobs.detect.outputs.release_version }}
+      is_main:
+        description: Whether the dispatched ref is main
+        value: ${{ jobs.detect.outputs.is_main }}
+      changed:
+        description: Whether frontend checks and deploy ran
+        value: ${{ jobs.detect.outputs.changed }}
+
+permissions:
+  contents: read
+
+jobs:
+  detect:
+    name: 🔍 Detect Changes & Version
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    outputs:
+      sha: ${{ steps.info.outputs.sha }}
+      version: ${{ steps.info.outputs.version }}
+      release_version: ${{ steps.info.outputs.release_version }}
+      is_main: ${{ steps.info.outputs.is_main }}
+      changed: ${{ steps.info.outputs.changed }}
+      unit_total: ${{ steps.info.outputs.unit_total }}
+      unit_matrix: ${{ steps.info.outputs.unit_matrix }}
+      lint_total: ${{ steps.info.outputs.lint_total }}
+      lint_matrix: ${{ steps.info.outputs.lint_matrix }}
+    steps:
+      - name: Checkout Code
+        uses: actions/checkout@v4
+        with:
+          repository: ThreadOps/threadops
+          token: ${{ secrets.PRIVATE_REPO_TOKEN }}
+          fetch-depth: 0
+          ref: ${{ inputs.ref }}
+
+      - name: Detect frontend changes, resolve version & size shards
+        id: info
+        env:
+          EVENT_NAME: ${{ inputs.event_name }}
+          EVENT_ACTION: ${{ inputs.event_action }}
+          INPUT_SCOPE: ${{ inputs.scope }}
+          PAYLOAD_REF: ${{ inputs.payload_ref }}
+          PAYLOAD_BEFORE: ${{ inputs.payload_before }}
+          PAYLOAD_FE: ${{ inputs.payload_fe }}
+          PAYLOAD_BE: ${{ inputs.payload_be }}
+        run: |
+          SHA=$(git rev-parse HEAD)
+          RELEASE_VERSION="0.1.$(git rev-list --first-parent --count HEAD)"
+          git fetch --tags || true
+          VERSION=$(git describe --tags --always --dirty 2>/dev/null || echo "v1.0.0-${SHA:0:7}")
+
+          if [ "$EVENT_NAME" = "workflow_dispatch" ] || [ -z "$PAYLOAD_REF" ] || [ "$PAYLOAD_REF" = "refs/heads/main" ]; then
+            IS_MAIN=true
+          else
+            IS_MAIN=false
+          fi
+
+          FE=false
+          BE=false
+          if [ "$EVENT_NAME" = "workflow_dispatch" ] && [ "$INPUT_SCOPE" != "auto" ]; then
+            case "$INPUT_SCOPE" in
+              both) FE=true; BE=true ;;
+              frontend) FE=true ;;
+              backend) BE=false ;;
+            esac
+          elif [ "$EVENT_NAME" = "repository_dispatch" ] && [ "$EVENT_ACTION" = "deploy-frontend-test" ]; then
+            FE=true
+            BE=false
+          elif [ -n "$PAYLOAD_FE" ] || [ -n "$PAYLOAD_BE" ]; then
+            [ "$PAYLOAD_FE" = "true" ] && FE=true
+            [ "$PAYLOAD_BE" = "true" ] && BE=true
+          else
+            BASE=""
+            if [ -n "$PAYLOAD_BEFORE" ] && [ "$PAYLOAD_BEFORE" != "0000000000000000000000000000000000000000" ] && git cat-file -e "${PAYLOAD_BEFORE}^{commit}" 2>/dev/null; then
+              BASE="$PAYLOAD_BEFORE"
+            elif git rev-parse --verify HEAD^1 >/dev/null 2>&1; then
+              BASE="HEAD^1"
+            fi
+
+            if [ -z "$BASE" ]; then
+              echo "No base commit available; running frontend."
+              FE=true
+              BE=true
+            else
+              echo "Diffing ${BASE}..${SHA} for ^(web|e2e)/"
+              CHANGED=$(git diff --name-only "$BASE" "$SHA")
+              printf '%s\n' "$CHANGED"
+              if printf '%s\n' "$CHANGED" | grep -qE '^(web|e2e)/'; then
+                FE=true
+              fi
+              if printf '%s\n' "$CHANGED" | grep -qE '^backend/'; then
+                BE=true
+              fi
+            fi
+          fi
+
+          # Stay within GitHub Free's 20 concurrent runner cap.
+          if [ "$FE" = "true" ] && [ "$BE" = "true" ]; then
+            UNIT_TOTAL=8
+            LINT_TOTAL=2
+          else
+            UNIT_TOTAL=12
+            LINT_TOTAL=4
+          fi
+
+          UNIT_MATRIX=$(jq -cn --argjson n "$UNIT_TOTAL" '[range(1; $n + 1)]')
+          LINT_MATRIX=$(jq -cn --argjson n "$LINT_TOTAL" '[range(1; $n + 1)]')
+
+          {
+            echo "sha=${SHA}"
+            echo "version=${VERSION}"
+            echo "release_version=${RELEASE_VERSION}"
+            echo "is_main=${IS_MAIN}"
+            echo "changed=${FE}"
+            echo "unit_total=${UNIT_TOTAL}"
+            echo "unit_matrix=${UNIT_MATRIX}"
+            echo "lint_total=${LINT_TOTAL}"
+            echo "lint_matrix=${LINT_MATRIX}"
+          } >> "$GITHUB_OUTPUT"
+
+          {
+            echo "### Frontend Change Detection"
+            echo ""
+            echo "| Field | Value |"
+            echo "| --- | --- |"
+            echo "| SHA | \`${SHA}\` |"
+            echo "| Version | \`v${RELEASE_VERSION}\` (\`${VERSION}\`) |"
+            echo "| Frontend changed | \`${FE}\` |"
+            echo "| Shards (unit / lint) | \`${UNIT_TOTAL}\` / \`${LINT_TOTAL}\` |"
+          } >> "$GITHUB_STEP_SUMMARY"
+
+  unit_tests:
+    name: 🧪 Unit (${{ matrix.shard }}/${{ needs.detect.outputs.unit_total }})
+    needs: detect
+    if: needs.detect.outputs.changed == 'true'
+    runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        shard: ${{ fromJSON(needs.detect.outputs.unit_matrix) }}
+    concurrency:
+      group: combined-web-unit-${{ matrix.shard }}
+      cancel-in-progress: true
+    timeout-minutes: 15
+    env:
+      SHARD: ${{ matrix.shard }}
+      SHARDS_TOTAL: ${{ needs.detect.outputs.unit_total }}
+    steps:
+      - name: Checkout Code
+        uses: actions/checkout@v4
+        with:
+          repository: ThreadOps/threadops
+          token: ${{ secrets.PRIVATE_REPO_TOKEN }}
+          ref: ${{ needs.detect.outputs.sha }}
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '22'
+          cache: 'npm'
+          cache-dependency-path: 'web/package-lock.json'
+
+      - name: Restore node_modules cache
+        id: nm-cache
+        uses: actions/cache@v4
+        with:
+          path: web/node_modules
+          key: ${{ runner.os }}-${{ runner.arch }}-node22-web-nm-${{ hashFiles('web/package-lock.json') }}
+
+      - name: Install Dependencies
+        if: steps.nm-cache.outputs.cache-hit != 'true'
+        working-directory: ./web
+        run: npm ci
+
+      # Thresholds are enforced across all merged shards in coverage_gate.
+      - name: Run Unit Test Shard
+        working-directory: ./web
+        run: |
+          npx vitest run \
+            --shard="${SHARD}/${SHARDS_TOTAL}" \
+            --coverage \
+            --coverage.reporter=json \
+            --coverage.thresholds.lines=0 \
+            --coverage.thresholds.functions=0 \
+            --coverage.thresholds.branches=0 \
+            --coverage.thresholds.statements=0
+
+      - name: Upload Shard Coverage
+        uses: actions/upload-artifact@v4
+        with:
+          name: combined-web-coverage-shard-${{ matrix.shard }}
+          path: web/coverage/coverage-final.json
+          retention-days: 1
+          if-no-files-found: error
+
+  lint:
+    name: 🧹 Lint (${{ matrix.shard }}/${{ needs.detect.outputs.lint_total }})
+    needs: detect
+    if: needs.detect.outputs.changed == 'true'
+    runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        shard: ${{ fromJSON(needs.detect.outputs.lint_matrix) }}
+    concurrency:
+      group: combined-web-lint-${{ matrix.shard }}
+      cancel-in-progress: true
+    timeout-minutes: 10
+    env:
+      SHARD: ${{ matrix.shard }}
+      SHARDS_TOTAL: ${{ needs.detect.outputs.lint_total }}
+    steps:
+      - name: Checkout Code
+        uses: actions/checkout@v4
+        with:
+          repository: ThreadOps/threadops
+          token: ${{ secrets.PRIVATE_REPO_TOKEN }}
+          ref: ${{ needs.detect.outputs.sha }}
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '22'
+          cache: 'npm'
+          cache-dependency-path: 'web/package-lock.json'
+
+      - name: Restore node_modules cache
+        id: nm-cache
+        uses: actions/cache@v4
+        with:
+          path: web/node_modules
+          key: ${{ runner.os }}-${{ runner.arch }}-node22-web-nm-${{ hashFiles('web/package-lock.json') }}
+
+      - name: Install Dependencies
+        if: steps.nm-cache.outputs.cache-hit != 'true'
+        working-directory: ./web
+        run: npm ci
+
+      - name: Restore ESLint cache
+        uses: actions/cache@v4
+        with:
+          path: .ci-cache/eslint
+          key: ${{ runner.os }}-node22-eslint-${{ matrix.shard }}of${{ needs.detect.outputs.lint_total }}-${{ hashFiles('web/package-lock.json', 'web/eslint.config.js', 'web/eslint.legacy-oversized.js') }}-${{ needs.detect.outputs.sha }}
+          restore-keys: |
+            ${{ runner.os }}-node22-eslint-${{ matrix.shard }}of${{ needs.detect.outputs.lint_total }}-${{ hashFiles('web/package-lock.json', 'web/eslint.config.js', 'web/eslint.legacy-oversized.js') }}-
+
+      - name: Run Sharded Lint
+        working-directory: ./web
+        run: |
+          mkdir -p ../.ci-cache/eslint
+          find . \( -name node_modules -o -name dist -o -name coverage -o -name .git \) -prune \
+            -o -type f \( -name '*.ts' -o -name '*.tsx' -o -name '*.mts' -o -name '*.cts' -o -name '*.js' -o -name '*.jsx' -o -name '*.mjs' -o -name '*.cjs' \) -print \
+            | sed 's|^\./||' \
+            | LC_ALL=C sort \
+            | awk -v shard="$SHARD" -v total="$SHARDS_TOTAL" 'NR % total == shard % total' > /tmp/eslint-files.txt
+          count=$(wc -l < /tmp/eslint-files.txt)
+          echo "Linting ${count} files (shard ${SHARD} of ${SHARDS_TOTAL})"
+          if [ "$count" -eq 0 ]; then
+            echo "::warning::No files assigned to lint shard ${SHARD}."
+            exit 0
+          fi
+          xargs -r -d '\n' npx eslint --no-warn-ignored --cache --cache-location "../.ci-cache/eslint/.eslintcache-${SHARD}" < /tmp/eslint-files.txt
+
+  typecheck:
+    name: 🧹 Typecheck
+    needs: detect
+    if: needs.detect.outputs.changed == 'true'
+    runs-on: ubuntu-latest
+    concurrency:
+      group: combined-web-typecheck
+      cancel-in-progress: true
+    timeout-minutes: 10
+    steps:
+      - name: Checkout Code
+        uses: actions/checkout@v4
+        with:
+          repository: ThreadOps/threadops
+          token: ${{ secrets.PRIVATE_REPO_TOKEN }}
+          ref: ${{ needs.detect.outputs.sha }}
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '22'
+          cache: 'npm'
+          cache-dependency-path: 'web/package-lock.json'
+
+      - name: Restore node_modules cache
+        id: nm-cache
+        uses: actions/cache@v4
+        with:
+          path: web/node_modules
+          key: ${{ runner.os }}-${{ runner.arch }}-node22-web-nm-${{ hashFiles('web/package-lock.json') }}
+
+      - name: Install Dependencies
+        if: steps.nm-cache.outputs.cache-hit != 'true'
+        working-directory: ./web
+        run: npm ci
+
+      - name: Restore TypeScript incremental cache
+        uses: actions/cache@v4
+        with:
+          path: .ci-cache/tsbuildinfo
+          key: ${{ runner.os }}-node22-tsc-${{ hashFiles('web/package-lock.json', 'web/tsconfig*.json') }}-${{ needs.detect.outputs.sha }}
+          restore-keys: |
+            ${{ runner.os }}-node22-tsc-${{ hashFiles('web/package-lock.json', 'web/tsconfig*.json') }}-
+
+      - name: Typecheck
+        working-directory: ./web
+        run: |
+          mkdir -p ../.ci-cache/tsbuildinfo
+          npx tsc -p tsconfig.app.json --noEmit --incremental --tsBuildInfoFile ../.ci-cache/tsbuildinfo/tsconfig.app.tsbuildinfo
+
+  coverage_gate:
+    name: 🧪 Coverage Gate
+    needs: [detect, unit_tests]
+    if: needs.detect.outputs.changed == 'true'
+    runs-on: ubuntu-latest
+    concurrency:
+      group: combined-web-coverage
+      cancel-in-progress: true
+    timeout-minutes: 10
+    env:
+      SHARDS_TOTAL: ${{ needs.detect.outputs.unit_total }}
+    steps:
+      - name: Checkout Code
+        uses: actions/checkout@v4
+        with:
+          repository: ThreadOps/threadops
+          token: ${{ secrets.PRIVATE_REPO_TOKEN }}
+          ref: ${{ needs.detect.outputs.sha }}
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '22'
+          cache: 'npm'
+          cache-dependency-path: 'web/package-lock.json'
+
+      - name: Restore node_modules cache
+        id: nm-cache
+        uses: actions/cache@v4
+        with:
+          path: web/node_modules
+          key: ${{ runner.os }}-${{ runner.arch }}-node22-web-nm-${{ hashFiles('web/package-lock.json') }}
+
+      - name: Install Dependencies
+        if: steps.nm-cache.outputs.cache-hit != 'true'
+        working-directory: ./web
+        run: npm ci
+
+      - name: Download Shard Coverage
+        uses: actions/download-artifact@v4
+        with:
+          pattern: combined-web-coverage-shard-*
+          path: ./web-coverage-shards
+
+      - name: Merge Coverage & Check Thresholds
+        working-directory: ./web
+        run: |
+          node --input-type=module <<'EOF'
+          import fs from 'node:fs';
+          import path from 'node:path';
+          import { createRequire } from 'node:module';
+
+          const require = createRequire(import.meta.url);
+          const libCoverage = require('istanbul-lib-coverage');
+          const libReport = require('istanbul-lib-report');
+          const reports = require('istanbul-reports');
+
+          const shardsDir = path.resolve('../web-coverage-shards');
+          const coverageMap = libCoverage.createCoverageMap({});
+          let merged = 0;
+
+          for (const entry of fs.readdirSync(shardsDir, { withFileTypes: true })) {
+            if (!entry.isDirectory()) continue;
+            const file = path.join(shardsDir, entry.name, 'coverage-final.json');
+            if (!fs.existsSync(file)) continue;
+            coverageMap.merge(JSON.parse(fs.readFileSync(file, 'utf8')));
+            merged += 1;
+          }
+
+          const expected = Number(process.env.SHARDS_TOTAL);
+          if (merged !== expected) {
+            console.error(`::error::Expected ${expected} coverage shard(s), found ${merged}.`);
+            process.exit(1);
+          }
+
+          const outDir = path.resolve('coverage');
+          fs.mkdirSync(outDir, { recursive: true });
+          fs.writeFileSync(path.join(outDir, 'coverage-final.json'), JSON.stringify(coverageMap.toJSON()));
+
+          const context = libReport.createContext({ dir: outDir, coverageMap });
+          reports.create('text-summary').execute(context);
+          reports.create('html').execute(context);
+
+          const configText = fs.readFileSync('vitest.config.ts', 'utf8');
+          const block = configText.match(/thresholds\s*:\s*\{([^}]*)\}/);
+          if (!block) {
+            console.error('::error::Could not locate thresholds block in web/vitest.config.ts.');
+            process.exit(1);
+          }
+
+          const summary = coverageMap.getCoverageSummary();
+          const rows = [];
+          let failed = false;
+          for (const metric of ['lines', 'functions', 'branches', 'statements']) {
+            const match = block[1].match(new RegExp(`${metric}\\s*:\\s*([0-9.]+)`));
+            if (!match) {
+              console.error(`::error::Missing threshold for ${metric} in web/vitest.config.ts.`);
+              process.exit(1);
+            }
+            const min = Number(match[1]);
+            const actual = summary[metric].pct;
+            const status = actual >= min ? 'PASS' : 'FAIL';
+            console.log(`${metric}: ${actual}% (minimum: ${min}%)`);
+            rows.push(`| ${metric} | ${actual}% | ${min}% | ${status} |`);
+            if (actual < min) {
+              console.error(`::error::Coverage for ${metric} (${actual}%) is below threshold (${min}%).`);
+              failed = true;
+            }
+          }
+          if (process.env.GITHUB_STEP_SUMMARY) {
+            fs.appendFileSync(
+              process.env.GITHUB_STEP_SUMMARY,
+              [
+                '### Frontend Coverage (Merged)',
+                '',
+                '| Metric | Actual | Minimum | Status |',
+                '| --- | --- | --- | --- |',
+                ...rows,
+                '',
+              ].join('\n'),
+            );
+          }
+          if (failed) process.exit(1);
+          EOF
+
+      - name: Upload Merged Coverage Report
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: web-coverage
+          path: web/coverage/
+          retention-days: 7
+          if-no-files-found: ignore
+
+  deploy_testing:
+    name: 🚀 Deploy Test (Vercel)
+    needs: [detect, coverage_gate, lint, typecheck]
+    if: needs.detect.outputs.changed == 'true' && (inputs.event_name == 'workflow_dispatch' || needs.detect.outputs.is_main == 'true')
+    runs-on: ubuntu-latest
+    concurrency:
+      group: frontend-test-server
+      cancel-in-progress: false
+    timeout-minutes: 15
+    environment: development
+    steps:
+      - name: Checkout Code
+        uses: actions/checkout@v4
+        with:
+          repository: ThreadOps/threadops
+          token: ${{ secrets.PRIVATE_REPO_TOKEN }}
+          fetch-depth: 0
+          ref: ${{ needs.detect.outputs.sha }}
+
+      - name: Deploy Frontend to Vercel (Test Environment)
+        working-directory: ./web
+        run: |
+          if [ -z "$VERCEL_TOKEN" ]; then
+            echo "::error::Secret VERCEL_TOKEN is not set in GitHub Environment 'development'."
+            exit 1
+          fi
+          if [ -z "$VERCEL_ORG_ID" ]; then
+            echo "::error::Secret VERCEL_ORG_ID is not set in GitHub Environment 'development'."
+            exit 1
+          fi
+          if [ -z "$VERCEL_PROJECT_ID" ]; then
+            echo "::error::Secret VERCEL_PROJECT_ID is not set in GitHub Environment 'development'."
+            exit 1
+          fi
+          npx vercel pull --yes --environment=production --token="$VERCEL_TOKEN"
+          npx vercel build --prod --token="$VERCEL_TOKEN"
+          npx vercel deploy --prebuilt --prod --token="$VERCEL_TOKEN"
+        env:
+          VERCEL_TOKEN: ${{ secrets.VERCEL_TOKEN }}
+          VERCEL_ORG_ID: ${{ secrets.VERCEL_ORG_ID }}
+          VERCEL_PROJECT_ID: ${{ secrets.VERCEL_PROJECT_ID }}
+          VITE_API_URL: /api/v1
+          VITE_BUILD_SHA: ${{ needs.detect.outputs.sha }}
+          VITE_RELEASE_VERSION: ${{ needs.detect.outputs.release_version }}
+
+      - name: Summary
+        run: |
+          {
+            echo "### Web Environment Deployed to Testing"
+            echo ""
+            echo "| Service | URL |"
+            echo "| --- | --- |"
+            echo "| Frontend URL (Vercel) | https://test1.threadops.in |"
+          } >> "$GITHUB_STEP_SUMMARY"

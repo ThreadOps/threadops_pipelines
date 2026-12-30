@@ -1,0 +1,244 @@
+name: _Reusable_Backend_Prod
+
+on:
+  workflow_call:
+    inputs:
+      sha:
+        type: string
+        required: true
+
+permissions:
+  contents: read
+  packages: write
+
+jobs:
+  deploy_primary:
+    name: 🚀 Deploy Coolify Primary
+    runs-on: ubuntu-latest
+    timeout-minutes: 25
+    concurrency:
+      group: backend-production
+      cancel-in-progress: false
+    environment:
+      name: production-direct
+      url: https://${{ vars.PROD_DOMAIN || 'app.threadops.in' }}
+    env:
+      BACKEND_REPO: ghcr.io/threadops/threadops-backend
+      SHA: ${{ inputs.sha }}
+      DOCKER_CLI_EXPERIMENTAL: enabled
+    steps:
+      - name: Set up Docker Buildx
+        uses: docker/setup-buildx-action@v3
+
+      - name: Log in to GHCR
+        uses: docker/login-action@v3
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+
+      - name: Snapshot current backend :production as :production-previous
+        run: |
+          if docker manifest inspect "${BACKEND_REPO}:production" > /dev/null 2>&1; then
+            docker buildx imagetools create --tag "${BACKEND_REPO}:production-previous" "${BACKEND_REPO}:production"
+            echo "Snapshotted ${BACKEND_REPO}:production -> ${BACKEND_REPO}:production-previous"
+          else
+            echo "No existing ${BACKEND_REPO}:production tag — first deploy, nothing to snapshot."
+          fi
+
+      - name: Retag backend :production
+        run: |
+          docker buildx imagetools create --tag "${BACKEND_REPO}:production" "${BACKEND_REPO}:${SHA}"
+          echo "### Promoting backend ${SHA} to production" >> "$GITHUB_STEP_SUMMARY"
+
+      - name: Trigger Coolify deploy (Backend-PROD)
+        id: coolify
+        env:
+          COOLIFY_WEBHOOK: ${{ secrets.COOLIFY_WEBHOOK_BACKEND }}
+          COOLIFY_TOKEN: ${{ secrets.COOLIFY_TOKEN }}
+        run: |
+          if [ -z "$COOLIFY_WEBHOOK" ]; then
+            echo "::error::Secret COOLIFY_WEBHOOK_BACKEND is not set in GitHub environment 'production-direct'."
+            exit 1
+          fi
+          COOLIFY_WEBHOOK=$(printf '%s' "$COOLIFY_WEBHOOK" | tr -d "\r\n\"' ")
+          COOLIFY_TOKEN=$(printf '%s' "$COOLIFY_TOKEN" | tr -d "\r\n\"' ")
+          case "$COOLIFY_WEBHOOK" in
+            https://*|http://*) ;;
+            *)
+              echo "::error::COOLIFY_WEBHOOK_BACKEND must be the full Deploy Webhook URL starting with https:// (got ${#COOLIFY_WEBHOOK} chars that do not)."
+              exit 1
+              ;;
+          esac
+          if [ -n "$COOLIFY_TOKEN" ]; then
+            RESPONSE=$(curl --fail --silent --show-error --request POST "$COOLIFY_WEBHOOK" \
+              --header "Authorization: Bearer ${COOLIFY_TOKEN}")
+          else
+            RESPONSE=$(curl --fail --silent --show-error --request POST "$COOLIFY_WEBHOOK")
+          fi
+          echo "Coolify response: ${RESPONSE}"
+          DEPLOYMENT_UUID=$(printf '%s' "$RESPONSE" | jq -r '.deployments[0].deployment_uuid // empty' 2>/dev/null || true)
+          echo "deployment_uuid=${DEPLOYMENT_UUID}" >> "$GITHUB_OUTPUT"
+          echo "Coolify deployment triggered successfully."
+
+      - name: Wait for Coolify deploy to finish (Backend-PROD)
+        env:
+          COOLIFY_WEBHOOK: ${{ secrets.COOLIFY_WEBHOOK_BACKEND }}
+          COOLIFY_TOKEN: ${{ secrets.COOLIFY_TOKEN }}
+          DEPLOYMENT_UUID: ${{ steps.coolify.outputs.deployment_uuid }}
+        run: |
+          COOLIFY_WEBHOOK=$(printf '%s' "$COOLIFY_WEBHOOK" | tr -d "\r\n\"' ")
+          COOLIFY_TOKEN=$(printf '%s' "$COOLIFY_TOKEN" | tr -d "\r\n\"' ")
+          if [ -z "$DEPLOYMENT_UUID" ] || [ -z "$COOLIFY_TOKEN" ]; then
+            echo "::warning::No Coolify deployment id or token; cannot poll status. Waiting a fixed 240s instead."
+            sleep 240
+            exit 0
+          fi
+          COOLIFY_BASE="${COOLIFY_WEBHOOK%%/api/v1/*}"
+          elapsed=0
+          while true; do
+            CODE=$(curl --silent --show-error --max-time 20 --output coolify-status.json --write-out '%{http_code}' \
+              --header "Authorization: Bearer ${COOLIFY_TOKEN}" \
+              "${COOLIFY_BASE}/api/v1/deployments/${DEPLOYMENT_UUID}" || echo 000)
+            if [ "$CODE" = 401 ] || [ "$CODE" = 403 ]; then
+              echo "::warning::The Coolify token cannot read deploy status (HTTP ${CODE}); give it the read permission. Waiting a fixed 240s instead."
+              sleep 240
+              break
+            fi
+            STATUS=$(jq -r '.status // "unknown"' coolify-status.json 2>/dev/null || echo unknown)
+            echo "  Coolify status: ${STATUS} (HTTP ${CODE}, ${elapsed}s)"
+            case "$STATUS" in
+              finished) echo "Production deploy finished after ${elapsed}s."; break ;;
+              failed|cancelled*) echo "::error::Coolify deployment ${STATUS}. Backup not touched."; exit 1 ;;
+            esac
+            if [ $elapsed -ge 900 ]; then
+              echo "::error::Coolify deployment did not finish within 900s. Backup not touched."
+              exit 1
+            fi
+            sleep 10
+            elapsed=$((elapsed + 10))
+          done
+
+      # Confirm the primary backend itself is healthy and serving through the failover Worker
+      # before the backup job restarts the standby (handles Coolify 401/403 blind waits too).
+      - name: Verify primary backend is healthy before touching backup
+        env:
+          HEALTH_URL: https://${{ vars.PROD_DOMAIN || 'app.threadops.in' }}/api/v1/health/live
+        run: |
+          elapsed=0
+          while [ $elapsed -le 180 ]; do
+            hdr="$(curl -sS --max-time 20 -o /dev/null -D - -w '%{http_code}' "$HEALTH_URL" | tr -d '\r' || true)"
+            code="$(printf '%s\n' "$hdr" | tail -n1)"
+            origin="$(printf '%s\n' "$hdr" | grep -i '^x-threadops-origin:' | head -n1 | cut -d: -f2- | xargs || true)"
+            echo "  Health check: HTTP ${code}, x-threadops-origin=${origin:-missing} (${elapsed}s)"
+            if [ "$code" = "200" ] && [ "$origin" = "primary" ]; then
+              echo "Primary backend is healthy and actively serving traffic. Safe to update backup."
+              exit 0
+            fi
+            sleep 5
+            elapsed=$((elapsed + 5))
+          done
+          echo "::error::Primary backend did not verify healthy via ${HEALTH_URL} (expected HTTP 200 with x-threadops-origin: primary) within 180s. Backup NOT touched."
+          exit 1
+
+      - name: Summary
+        run: |
+          {
+            echo "### ✅ Backend Production Deployed (Coolify Primary)"
+            echo ""
+            echo "| Field | Value |"
+            echo "| --- | --- |"
+            echo "| SHA | \`${SHA}\` |"
+            echo "| Backend image | \`${BACKEND_REPO}:production\` (-> ${SHA}) |"
+            echo "| Target resource | Coolify \`Backend-PROD\` |"
+            echo "| Status | Healthy & serving; backup update follows |"
+          } >> "$GITHUB_STEP_SUMMARY"
+
+  deploy_backup:
+    name: 🛟 Deploy Oracle Standby Backup
+    needs: deploy_primary
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    concurrency:
+      group: backend-backup
+      cancel-in-progress: false
+    environment:
+      name: production-direct
+    permissions:
+      contents: read
+      packages: read
+    env:
+      BACKEND_REPO: ghcr.io/threadops/threadops-backend
+      SHA: ${{ inputs.sha }}
+      BACKUP_SERVER_HOST: ${{ secrets.BACKUP_SERVER_HOST }}
+    steps:
+      - name: Backup secrets missing
+        if: env.BACKUP_SERVER_HOST == ''
+        run: |
+          echo "::error::BACKUP_SERVER_HOST is not set on environment 'production-direct'; the backup still runs the previous build."
+          exit 1
+
+      - name: Log in to GHCR
+        uses: docker/login-action@v3
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+
+      - name: Take Backend JAR for Backup Standby from the image
+        run: |
+          mkdir -p ./dist-backup
+          container=$(docker create "${BACKEND_REPO}:${SHA}")
+          docker cp "${container}:/app/app.jar" "./dist-backup/api-${SHA}.jar"
+          docker rm "${container}" > /dev/null
+
+      - name: Deploy JAR and verify health on Backup Standby Server
+        id: backup
+        if: env.BACKUP_SERVER_HOST != ''
+        timeout-minutes: 25
+        env:
+          SSH_KEY: ${{ secrets.OCI_SSH_KEY }}
+          HOST: ${{ env.BACKUP_SERVER_HOST }}
+        run: |
+          mkdir -p ~/.ssh
+          printf '%s\n' "$SSH_KEY" > ~/.ssh/id_rsa
+          chmod 600 ~/.ssh/id_rsa
+          scp -o StrictHostKeyChecking=no ./dist-backup/api-*.jar "ubuntu@${HOST}":/home/ubuntu/threadops/app.jar
+          ssh -o StrictHostKeyChecking=no -o ServerAliveInterval=15 -o ServerAliveCountMax=8 "ubuntu@${HOST}" '
+            set -e
+            cd /home/ubuntu/threadops
+            sudo docker compose up -d --build
+            echo "Waiting for backup backend to report healthy..."
+            elapsed=0
+            until sudo docker exec threadops-caddy wget -qO- http://backend:8080/actuator/health 2>/dev/null | grep -q "UP"; do
+              if [ $elapsed -ge 900 ]; then
+                echo "::error::Backup backend did not report UP within 900s."
+                sudo docker logs --tail 50 threadops-backend
+                exit 1
+              fi
+              sleep 10
+              elapsed=$((elapsed + 10))
+              echo "  still starting... ${elapsed}s"
+            done
+            echo "Backup backend is healthy after ${elapsed}s."
+          '
+
+      - name: Backup Summary
+        if: always() && env.BACKUP_SERVER_HOST != ''
+        env:
+          BACKUP_OUTCOME: ${{ steps.backup.outcome }}
+        run: |
+          if [ "$BACKUP_OUTCOME" = "success" ]; then
+            STATUS="Docker container rebuilt & healthy"
+          else
+            STATUS="⚠️ Backup deploy ${BACKUP_OUTCOME}; production is live, check the Oracle standby"
+            echo "::warning::Backup standby deploy ${BACKUP_OUTCOME}. Production is unaffected."
+          fi
+          {
+            echo "### Backend Backup (Oracle Standby)"
+            echo ""
+            echo "| Field | Value |"
+            echo "| --- | --- |"
+            echo "| SHA | \`${SHA}\` |"
+            echo "| Status | ${STATUS} |"
+          } >> "$GITHUB_STEP_SUMMARY"
