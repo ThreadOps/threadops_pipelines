@@ -231,10 +231,81 @@ jobs:
           echo "Purged Cloudflare edge cache for zone ${CF_ZONE_ID} (${PROD_DOMAIN})."
           echo "status=purged" >> "$GITHUB_OUTPUT"
 
+      # Prevents a repeat of the 2026-12-30 cache-poisoning incident where /assets/*.js
+      # served text/html from Cloudflare edge cache.
+      - name: Smoke test live HTML and /assets/* MIME types
+        id: smoke
+        env:
+          PROD_DOMAIN: ${{ vars.PROD_DOMAIN || 'app.threadops.in' }}
+        run: |
+          APP_URL="https://${PROD_DOMAIN}"
+          CHROME_ACCEPT="text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8"
+          ok=false
+          for attempt in 1 2 3 4 5 6; do
+            echo "Smoke test attempt ${attempt}/6 against ${APP_URL}/"
+            html="$(curl -sS --max-time 20 -H "Accept: ${CHROME_ACCEPT}" -w '\n%{http_code}' "${APP_URL}/" || true)"
+            html_code="$(printf '%s\n' "$html" | tail -n1)"
+            html_body="$(printf '%s\n' "$html" | sed '$d')"
+            if [ "$html_code" != "200" ]; then
+              echo "  HTML returned HTTP ${html_code}; retrying in 5s..."
+              sleep 5
+              continue
+            fi
+
+            assets="$(printf '%s' "$html_body" | grep -oE '/assets/[^"'\'' >]+\.(js|mjs|css)' | sort -u || true)"
+            if [ -z "$assets" ]; then
+              echo "::warning::No /assets/* JS/CSS URLs found in ${APP_URL}/ HTML."
+              ok=true
+              break
+            fi
+
+            all_ok=true
+            while IFS= read -r asset; do
+              [ -z "$asset" ] && continue
+              hdr="$(curl -sS --max-time 20 -o /dev/null -D - -w '%{http_code}' -H "Accept: */*" "${APP_URL}${asset}" | tr -d '\r' || true)"
+              code="$(printf '%s\n' "$hdr" | tail -n1)"
+              ctype="$(printf '%s\n' "$hdr" | grep -i '^content-type:' | head -n1 | cut -d: -f2- | xargs || true)"
+              echo "  ${asset} -> HTTP ${code}, content-type=${ctype}"
+              if [ "$code" != "200" ]; then
+                all_ok=false
+                break
+              fi
+              case "$asset" in
+                *.js|*.mjs)
+                  if ! printf '%s' "$ctype" | grep -qi 'javascript'; then
+                    all_ok=false
+                    break
+                  fi
+                  ;;
+                *.css)
+                  if ! printf '%s' "$ctype" | grep -qi 'text/css'; then
+                    all_ok=false
+                    break
+                  fi
+                  ;;
+              esac
+            done <<< "$assets"
+
+            if [ "$all_ok" = "true" ]; then
+              ok=true
+              break
+            fi
+            echo "  Asset MIME check did not pass yet; retrying in 5s..."
+            sleep 5
+          done
+
+          if [ "$ok" != "true" ]; then
+            echo "::error::Post-purge smoke test failed: live /assets/* returned non-200 or wrong Content-Type (e.g. text/html)."
+            echo "smoke_status=failed" >> "$GITHUB_OUTPUT"
+            exit 1
+          fi
+          echo "smoke_status=passed" >> "$GITHUB_OUTPUT"
+
       - name: Summary
         env:
           PROD_DOMAIN: ${{ vars.PROD_DOMAIN || 'app.threadops.in' }}
           PURGE_STATUS: ${{ steps.purge.outputs.status }}
+          SMOKE_STATUS: ${{ steps.smoke.outputs.smoke_status }}
         run: |
           {
             echo "### Cloudflare Edge Cache Purge"
@@ -243,7 +314,8 @@ jobs:
             echo "| --- | --- |"
             echo "| Host | \`${PROD_DOMAIN}\` |"
             echo "| SHA | \`${SHA}\` |"
-            echo "| Status | ${PURGE_STATUS} |"
+            echo "| Purge Status | ${PURGE_STATUS} |"
+            echo "| Asset Smoke Test | ${SMOKE_STATUS} |"
           } >> "$GITHUB_STEP_SUMMARY"
 
   deploy_backend_prod:
@@ -369,6 +441,28 @@ jobs:
             sleep 10
             elapsed=$((elapsed + 10))
           done
+
+      # Confirm the primary backend itself is healthy and serving through the failover Worker
+      # before the backup job restarts the standby (handles Coolify 401/403 blind waits too).
+      - name: Verify primary backend is healthy before touching backup
+        env:
+          HEALTH_URL: https://${{ vars.PROD_DOMAIN || 'app.threadops.in' }}/api/v1/health/live
+        run: |
+          elapsed=0
+          while [ $elapsed -le 180 ]; do
+            hdr="$(curl -sS --max-time 20 -o /dev/null -D - -w '%{http_code}' "$HEALTH_URL" | tr -d '\r' || true)"
+            code="$(printf '%s\n' "$hdr" | tail -n1)"
+            origin="$(printf '%s\n' "$hdr" | grep -i '^x-threadops-origin:' | head -n1 | cut -d: -f2- | xargs || true)"
+            echo "  Health check: HTTP ${code}, x-threadops-origin=${origin:-missing} (${elapsed}s)"
+            if [ "$code" = "200" ] && [ "$origin" = "primary" ]; then
+              echo "Primary backend is healthy and actively serving traffic. Safe to update backup."
+              exit 0
+            fi
+            sleep 5
+            elapsed=$((elapsed + 5))
+          done
+          echo "::error::Primary backend did not verify healthy via ${HEALTH_URL} (expected HTTP 200 with x-threadops-origin: primary) within 180s. Backup NOT touched."
+          exit 1
 
       - name: Summary
         run: |
