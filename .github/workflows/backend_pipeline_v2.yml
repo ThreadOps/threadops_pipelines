@@ -1,0 +1,87 @@
+name: 0_Backend_Test_V2
+
+run-name: >-
+  ${{ github.event_name == 'repository_dispatch'
+      && format('{0} ({1})', github.event.client_payload.message, github.event.client_payload.sha)
+      || format('Backend V2 ({0}, {1})', inputs.ref || 'main', inputs.scope || 'backend') }}
+
+# Standalone Backend V2 workflow (reuses _reusable_backend_test.yml & _reusable_backend_prod.yml).
+# Completely separate graph from frontend — zero shared columns or crossing lines.
+# Listens on `deploy-backend-v2` so it never clashes with legacy workflows or 0_Combined_Test_Deploy.
+on:
+  repository_dispatch:
+    types: [deploy-backend-v2]
+  workflow_dispatch:
+    inputs:
+      ref:
+        description: 'ThreadOps branch, tag or commit SHA to deploy'
+        required: true
+        default: 'main'
+      scope:
+        description: 'Run always (backend) or only if backend/ changed (auto)'
+        type: choice
+        required: true
+        default: backend
+        options:
+          - backend
+          - auto
+
+permissions:
+  contents: read
+  packages: write
+
+jobs:
+  ci_and_test:
+    name: ⚙️ Backend CI & Test
+    uses: ./.github/workflows/_reusable_backend_test.yml
+    with:
+      ref: ${{ github.event.client_payload.sha || inputs.ref || 'main' }}
+      scope: ${{ inputs.scope || 'auto' }}
+      event_name: ${{ github.event_name }}
+      event_action: ${{ github.event.action || '' }}
+      payload_ref: ${{ github.event.client_payload.ref || '' }}
+      payload_before: ${{ github.event.client_payload.before || '' }}
+      payload_fe: ${{ github.event.client_payload.frontend_changed || '' }}
+      payload_be: ${{ github.event.client_payload.backend_changed || '' }}
+    secrets: inherit
+
+  approve_production:
+    name: ✅ Production Approval Gate
+    needs: ci_and_test
+    # Holds no concurrency lock so a waiting run never blocks direct prod deploys.
+    if: >-
+      !cancelled()
+      && needs.ci_and_test.result == 'success'
+      && needs.ci_and_test.outputs.changed == 'true'
+      && (github.event_name == 'workflow_dispatch' || needs.ci_and_test.outputs.is_main == 'true')
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    environment:
+      name: production
+      url: https://${{ vars.PROD_DOMAIN || 'app.threadops.in' }}
+    steps:
+      - name: Release approved
+        env:
+          SHA: ${{ needs.ci_and_test.outputs.sha }}
+        run: |
+          echo "Backend production release approved for ${SHA}."
+          {
+            echo "### Backend Production Release Approved"
+            echo ""
+            echo "| Field | Value |"
+            echo "| --- | --- |"
+            echo "| SHA | \`${SHA}\` |"
+          } >> "$GITHUB_STEP_SUMMARY"
+
+  prod:
+    name: 🚀 Backend Prod
+    needs: [ci_and_test, approve_production]
+    if: >-
+      !cancelled()
+      && needs.ci_and_test.result == 'success'
+      && needs.ci_and_test.outputs.changed == 'true'
+      && needs.approve_production.result == 'success'
+    uses: ./.github/workflows/_reusable_backend_prod.yml
+    with:
+      sha: ${{ needs.ci_and_test.outputs.sha }}
+    secrets: inherit
