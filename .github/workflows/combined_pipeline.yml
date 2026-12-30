@@ -32,12 +32,12 @@ on:
         description: 'Which apps to check and deploy'
         type: choice
         required: true
-        default: auto
+        default: both
         options:
-          - auto
           - both
           - frontend
           - backend
+          - auto
 
 jobs:
   # ---------------------------------------------------------------------------
