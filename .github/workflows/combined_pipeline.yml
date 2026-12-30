@@ -313,9 +313,19 @@ jobs:
         working-directory: ./web
         run: npm ci
 
+      - name: Restore TypeScript incremental cache
+        uses: actions/cache@v4
+        with:
+          path: .ci-cache/tsbuildinfo
+          key: ${{ runner.os }}-node22-tsc-${{ hashFiles('web/package-lock.json', 'web/tsconfig*.json') }}-${{ needs.detect_frontend_changes.outputs.sha }}
+          restore-keys: |
+            ${{ runner.os }}-node22-tsc-${{ hashFiles('web/package-lock.json', 'web/tsconfig*.json') }}-
+
       - name: Typecheck
         working-directory: ./web
-        run: npm run typecheck
+        run: |
+          mkdir -p ../.ci-cache/tsbuildinfo
+          npx tsc -p tsconfig.app.json --noEmit --incremental --tsBuildInfoFile ../.ci-cache/tsbuildinfo/tsconfig.app.tsbuildinfo
 
   web_lint:
     name: 🧹 Web Lint (${{ matrix.shard }}/${{ needs.detect_frontend_changes.outputs.lint_total }})
@@ -359,9 +369,18 @@ jobs:
         working-directory: ./web
         run: npm ci
 
+      - name: Restore ESLint cache
+        uses: actions/cache@v4
+        with:
+          path: .ci-cache/eslint
+          key: ${{ runner.os }}-node22-eslint-${{ matrix.shard }}of${{ needs.detect_frontend_changes.outputs.lint_total }}-${{ hashFiles('web/package-lock.json', 'web/eslint.config.js', 'web/eslint.legacy-oversized.js') }}-${{ needs.detect_frontend_changes.outputs.sha }}
+          restore-keys: |
+            ${{ runner.os }}-node22-eslint-${{ matrix.shard }}of${{ needs.detect_frontend_changes.outputs.lint_total }}-${{ hashFiles('web/package-lock.json', 'web/eslint.config.js', 'web/eslint.legacy-oversized.js') }}-
+
       - name: Run Sharded Lint
         working-directory: ./web
         run: |
+          mkdir -p ../.ci-cache/eslint
           find . \( -name node_modules -o -name dist -o -name coverage -o -name .git \) -prune \
             -o -type f \( -name '*.ts' -o -name '*.tsx' -o -name '*.mts' -o -name '*.cts' -o -name '*.js' -o -name '*.jsx' -o -name '*.mjs' -o -name '*.cjs' \) -print \
             | sed 's|^\./||' \
@@ -373,7 +392,7 @@ jobs:
             echo "::warning::No files assigned to lint shard ${SHARD}."
             exit 0
           fi
-          xargs -r -d '\n' npx eslint --no-warn-ignored < /tmp/eslint-files.txt
+          xargs -r -d '\n' npx eslint --no-warn-ignored --cache --cache-location "../.ci-cache/eslint/.eslintcache-${SHARD}" < /tmp/eslint-files.txt
 
   web_unit_tests:
     name: 🧪 Web Unit (${{ matrix.shard }}/${{ needs.detect_frontend_changes.outputs.unit_total }})
@@ -528,6 +547,7 @@ jobs:
           }
 
           const summary = coverageMap.getCoverageSummary();
+          const rows = [];
           let failed = false;
           for (const metric of ['lines', 'functions', 'branches', 'statements']) {
             const match = block[1].match(new RegExp(`${metric}\\s*:\\s*([0-9.]+)`));
@@ -537,11 +557,26 @@ jobs:
             }
             const min = Number(match[1]);
             const actual = summary[metric].pct;
+            const status = actual >= min ? 'PASS' : 'FAIL';
             console.log(`${metric}: ${actual}% (minimum: ${min}%)`);
+            rows.push(`| ${metric} | ${actual}% | ${min}% | ${status} |`);
             if (actual < min) {
               console.error(`::error::Coverage for ${metric} (${actual}%) is below threshold (${min}%).`);
               failed = true;
             }
+          }
+          if (process.env.GITHUB_STEP_SUMMARY) {
+            fs.appendFileSync(
+              process.env.GITHUB_STEP_SUMMARY,
+              [
+                '### Frontend Coverage (Merged)',
+                '',
+                '| Metric | Actual | Minimum | Status |',
+                '| --- | --- | --- | --- |',
+                ...rows,
+                '',
+              ].join('\n'),
+            );
           }
           if (failed) process.exit(1);
           EOF
@@ -694,8 +729,11 @@ jobs:
       - name: Run Integration Test Shard
         working-directory: ./backend
         run: |
-          find src/test/java -name '*IT.java' | LC_ALL=C sort \
-            | awk -v group="$GROUP" -v total="$GROUPS_TOTAL" 'NR % total == group % total' \
+          # Stripe heavy migration ITs separately from Spring ITs so they spread evenly across shards.
+          {
+            find src/test/java/com/threadops/api/migration -name '*IT.java' 2>/dev/null | LC_ALL=C sort
+            find src/test/java -name '*IT.java' -not -path 'src/test/java/com/threadops/api/migration/*' | LC_ALL=C sort
+          } | awk -v group="$GROUP" -v total="$GROUPS_TOTAL" 'NR % total == group % total' \
             | sed -e 's#^src/test/java/##' -e 's#\.java$##' -e 's#/#.#g' > test-group.txt
           expected=$(wc -l < test-group.txt)
           echo "Running ${expected} integration test classes (shard ${GROUP} of ${GROUPS_TOTAL})"
@@ -761,6 +799,30 @@ jobs:
           cp ../coverage/combined-be-coverage-unit/jacoco.exec target/jacoco.exec
           cat ../coverage/combined-be-coverage-integration-*/jacoco-it.exec > target/jacoco-it.exec
           ./mvnw -B verify -Dcheckstyle.skip=true -DskipTests
+
+      - name: Publish Backend Coverage Summary
+        if: always()
+        run: |
+          if [ ! -f backend/target/site/jacoco/jacoco.csv ]; then
+            exit 0
+          fi
+          awk -F',' '
+            NR > 1 {
+              lm += $8; lc += $9
+              bm += $6; bc += $7
+            }
+            END {
+              lt = lm + lc; bt = bm + bc
+              lp = (lt > 0) ? sprintf("%.2f%%", (lc / lt) * 100) : "n/a"
+              bp = (bt > 0) ? sprintf("%.2f%%", (bc / bt) * 100) : "n/a"
+              print "### Backend Coverage (Merged JaCoCo)"
+              print ""
+              print "| Metric | Covered | Total | Actual |"
+              print "| --- | --- | --- | --- |"
+              print "| Lines | " lc " | " lt " | " lp " |"
+              print "| Branches | " bc " | " bt " | " bp " |"
+            }
+          ' backend/target/site/jacoco/jacoco.csv >> "$GITHUB_STEP_SUMMARY"
 
       - name: Upload JaCoCo Coverage Report
         if: always()
