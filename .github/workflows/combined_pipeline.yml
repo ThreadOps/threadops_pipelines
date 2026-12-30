@@ -41,7 +41,421 @@ on:
 
 jobs:
   # ---------------------------------------------------------------------------
-  # Separate change detection & versioning for Frontend and Backend
+  # Backend Lane (top): Detect -> Tests -> Coverage/Package -> Image & Test
+  # ---------------------------------------------------------------------------
+
+  detect_backend_changes:
+    name: 🔍 Backend · Detect Changes & Version
+    if: github.event_name != 'repository_dispatch' || github.event.action != 'deploy-frontend-test'
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    outputs:
+      sha: ${{ steps.info.outputs.sha }}
+      version: ${{ steps.info.outputs.version }}
+      is_main: ${{ steps.info.outputs.is_main }}
+      changed: ${{ steps.info.outputs.changed }}
+      it_total: ${{ steps.info.outputs.it_total }}
+      it_matrix: ${{ steps.info.outputs.it_matrix }}
+    steps:
+      - name: Checkout Code
+        uses: actions/checkout@v4
+        with:
+          repository: ThreadOps/threadops
+          token: ${{ secrets.PRIVATE_REPO_TOKEN }}
+          fetch-depth: 0
+          ref: ${{ github.event.client_payload.sha || inputs.ref || 'main' }}
+
+      - name: Detect backend changes, resolve version & size shards
+        id: info
+        env:
+          EVENT_NAME: ${{ github.event_name }}
+          EVENT_ACTION: ${{ github.event.action }}
+          INPUT_SCOPE: ${{ inputs.scope }}
+          PAYLOAD_REF: ${{ github.event.client_payload.ref }}
+          PAYLOAD_BEFORE: ${{ github.event.client_payload.before }}
+          PAYLOAD_FE: ${{ github.event.client_payload.frontend_changed }}
+          PAYLOAD_BE: ${{ github.event.client_payload.backend_changed }}
+        run: |
+          SHA=$(git rev-parse HEAD)
+          git fetch --tags || true
+          VERSION=$(git describe --tags --always --dirty 2>/dev/null || echo "v1.0.0-${SHA:0:7}")
+
+          if [ "$EVENT_NAME" = "workflow_dispatch" ] || [ -z "$PAYLOAD_REF" ] || [ "$PAYLOAD_REF" = "refs/heads/main" ]; then
+            IS_MAIN=true
+          else
+            IS_MAIN=false
+          fi
+
+          FE=false
+          BE=false
+          if [ "$EVENT_NAME" = "workflow_dispatch" ] && [ "$INPUT_SCOPE" != "auto" ]; then
+            case "$INPUT_SCOPE" in
+              both) FE=true; BE=true ;;
+              frontend) FE=false ;;
+              backend) BE=true ;;
+            esac
+          elif [ "$EVENT_NAME" = "repository_dispatch" ] && [ "$EVENT_ACTION" = "deploy-backend-test" ]; then
+            FE=false
+            BE=true
+          elif [ -n "$PAYLOAD_FE" ] || [ -n "$PAYLOAD_BE" ]; then
+            [ "$PAYLOAD_FE" = "true" ] && FE=true
+            [ "$PAYLOAD_BE" = "true" ] && BE=true
+          else
+            BASE=""
+            if [ -n "$PAYLOAD_BEFORE" ] && [ "$PAYLOAD_BEFORE" != "0000000000000000000000000000000000000000" ] && git cat-file -e "${PAYLOAD_BEFORE}^{commit}" 2>/dev/null; then
+              BASE="$PAYLOAD_BEFORE"
+            elif git rev-parse --verify HEAD^1 >/dev/null 2>&1; then
+              BASE="HEAD^1"
+            fi
+
+            if [ -z "$BASE" ]; then
+              echo "No base commit available; running backend."
+              FE=true
+              BE=true
+            else
+              echo "Diffing ${BASE}..${SHA} for ^backend/"
+              CHANGED=$(git diff --name-only "$BASE" "$SHA")
+              printf '%s\n' "$CHANGED"
+              if printf '%s\n' "$CHANGED" | grep -qE '^(web|e2e)/'; then
+                FE=true
+              fi
+              if printf '%s\n' "$CHANGED" | grep -qE '^backend/'; then
+                BE=true
+              fi
+            fi
+          fi
+
+          # Stay within GitHub Free's 20 concurrent runner cap.
+          if [ "$FE" = "true" ] && [ "$BE" = "true" ]; then
+            IT_TOTAL=8
+          else
+            IT_TOTAL=12
+          fi
+
+          IT_MATRIX=$(jq -cn --argjson n "$IT_TOTAL" '[range(1; $n + 1)]')
+
+          {
+            echo "sha=${SHA}"
+            echo "version=${VERSION}"
+            echo "is_main=${IS_MAIN}"
+            echo "changed=${BE}"
+            echo "it_total=${IT_TOTAL}"
+            echo "it_matrix=${IT_MATRIX}"
+          } >> "$GITHUB_OUTPUT"
+
+          {
+            echo "### Backend Change Detection"
+            echo ""
+            echo "| Field | Value |"
+            echo "| --- | --- |"
+            echo "| SHA | \`${SHA}\` |"
+            echo "| Version | \`${VERSION}\` |"
+            echo "| Backend changed | \`${BE}\` |"
+            echo "| Integration shards | \`${IT_TOTAL}\` |"
+          } >> "$GITHUB_STEP_SUMMARY"
+
+  be_integration_tests:
+    name: 🧪 Backend IT (${{ matrix.group }}/${{ needs.detect_backend_changes.outputs.it_total }})
+    needs: detect_backend_changes
+    if: needs.detect_backend_changes.outputs.changed == 'true'
+    runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        group: ${{ fromJSON(needs.detect_backend_changes.outputs.it_matrix) }}
+    concurrency:
+      group: combined-be-it-${{ matrix.group }}
+      cancel-in-progress: true
+    timeout-minutes: 20
+    env:
+      GROUP: ${{ matrix.group }}
+      GROUPS_TOTAL: ${{ needs.detect_backend_changes.outputs.it_total }}
+    steps:
+      - name: Checkout Code
+        uses: actions/checkout@v4
+        with:
+          repository: ThreadOps/threadops
+          token: ${{ secrets.PRIVATE_REPO_TOKEN }}
+          ref: ${{ needs.detect_backend_changes.outputs.sha }}
+
+      - name: Set up JDK 25
+        uses: actions/setup-java@v5
+        with:
+          java-version: '25'
+          distribution: 'temurin'
+          cache: 'maven'
+
+      - name: Run Integration Test Shard
+        working-directory: ./backend
+        run: |
+          # Stripe heavy migration ITs separately from Spring ITs so they spread evenly across shards.
+          {
+            find src/test/java/com/threadops/api/migration -name '*IT.java' 2>/dev/null | LC_ALL=C sort
+            find src/test/java -name '*IT.java' -not -path 'src/test/java/com/threadops/api/migration/*' | LC_ALL=C sort
+          } | awk -v group="$GROUP" -v total="$GROUPS_TOTAL" 'NR % total == group % total' \
+            | sed -e 's#^src/test/java/##' -e 's#\.java$##' -e 's#/#.#g' > test-group.txt
+          expected=$(wc -l < test-group.txt)
+          echo "Running ${expected} integration test classes (shard ${GROUP} of ${GROUPS_TOTAL})"
+          ./mvnw -B verify -Dcheckstyle.skip=true -Dtest=NoUnitTests -Dsurefire.failIfNoSpecifiedTests=false \
+            -Dit.test="$(paste -sd, test-group.txt)" -Djacoco.haltOnFailure=false
+          ran=$(find target/failsafe-reports -name 'TEST-*.xml' | wc -l)
+          if [ "$ran" -ne "$expected" ]; then
+            echo "::error::Expected ${expected} test classes but ${ran} ran."
+            exit 1
+          fi
+
+      - name: Upload Failsafe Reports
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: combined-be-failsafe-reports-${{ matrix.group }}
+          path: backend/target/failsafe-reports/
+          retention-days: 7
+          if-no-files-found: ignore
+
+      - name: Upload Coverage Data
+        uses: actions/upload-artifact@v4
+        with:
+          name: combined-be-coverage-integration-${{ matrix.group }}
+          path: backend/target/jacoco-it.exec
+          retention-days: 1
+          if-no-files-found: error
+
+  be_unit_tests:
+    name: 🧪 Backend Unit & Checkstyle
+    needs: detect_backend_changes
+    if: needs.detect_backend_changes.outputs.changed == 'true'
+    runs-on: ubuntu-latest
+    concurrency:
+      group: combined-be-unit
+      cancel-in-progress: true
+    timeout-minutes: 15
+    steps:
+      - name: Checkout Code
+        uses: actions/checkout@v4
+        with:
+          repository: ThreadOps/threadops
+          token: ${{ secrets.PRIVATE_REPO_TOKEN }}
+          ref: ${{ needs.detect_backend_changes.outputs.sha }}
+
+      - name: Set up JDK 25
+        uses: actions/setup-java@v5
+        with:
+          java-version: '25'
+          distribution: 'temurin'
+          cache: 'maven'
+
+      # Checkstyle runs once here; integration shards skip it with -Dcheckstyle.skip=true.
+      - name: Run Unit Tests
+        working-directory: ./backend
+        run: ./mvnw -B test
+
+      - name: Upload Surefire Reports
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: combined-be-surefire-reports
+          path: backend/target/surefire-reports/
+          retention-days: 7
+          if-no-files-found: ignore
+
+      - name: Upload Coverage Data
+        uses: actions/upload-artifact@v4
+        with:
+          name: combined-be-coverage-unit
+          path: backend/target/jacoco.exec
+          retention-days: 1
+          if-no-files-found: error
+
+  be_test_and_coverage:
+    name: 🧪 Backend Coverage & Package
+    needs: [detect_backend_changes, be_unit_tests, be_integration_tests]
+    if: needs.detect_backend_changes.outputs.changed == 'true'
+    runs-on: ubuntu-latest
+    concurrency:
+      group: combined-be-coverage
+      cancel-in-progress: true
+    timeout-minutes: 15
+    steps:
+      - name: Checkout Code
+        uses: actions/checkout@v4
+        with:
+          repository: ThreadOps/threadops
+          token: ${{ secrets.PRIVATE_REPO_TOKEN }}
+          ref: ${{ needs.detect_backend_changes.outputs.sha }}
+
+      - name: Set up JDK 25
+        uses: actions/setup-java@v5
+        with:
+          java-version: '25'
+          distribution: 'temurin'
+          cache: 'maven'
+
+      - name: Download Coverage Data
+        uses: actions/download-artifact@v4
+        with:
+          pattern: combined-be-coverage-*
+          path: ./coverage
+
+      - name: Check Coverage and Build the JAR
+        working-directory: ./backend
+        run: |
+          mkdir -p target
+          cp ../coverage/combined-be-coverage-unit/jacoco.exec target/jacoco.exec
+          cat ../coverage/combined-be-coverage-integration-*/jacoco-it.exec > target/jacoco-it.exec
+          ./mvnw -B verify -Dcheckstyle.skip=true -DskipTests
+
+      - name: Publish Backend Coverage Summary
+        if: always()
+        run: |
+          if [ ! -f backend/target/site/jacoco/jacoco.csv ]; then
+            exit 0
+          fi
+          awk -F',' '
+            NR > 1 {
+              lm += $8; lc += $9
+              bm += $6; bc += $7
+            }
+            END {
+              lt = lm + lc; bt = bm + bc
+              lp = (lt > 0) ? sprintf("%.2f%%", (lc / lt) * 100) : "n/a"
+              bp = (bt > 0) ? sprintf("%.2f%%", (bc / bt) * 100) : "n/a"
+              print "### Backend Coverage (Merged JaCoCo)"
+              print ""
+              print "| Metric | Covered | Total | Actual |"
+              print "| --- | --- | --- | --- |"
+              print "| Lines | " lc " | " lt " | " lp " |"
+              print "| Branches | " bc " | " bt " | " bp " |"
+            }
+          ' backend/target/site/jacoco/jacoco.csv >> "$GITHUB_STEP_SUMMARY"
+
+      - name: Upload JaCoCo Coverage Report
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: backend-jacoco-report
+          path: backend/target/site/jacoco/
+          retention-days: 7
+          if-no-files-found: ignore
+
+      - name: Upload Backend JAR
+        uses: actions/upload-artifact@v4
+        with:
+          name: combined-be-jar
+          path: backend/target/api-*.jar
+          retention-days: 1
+
+  be_build_image:
+    name: 📦 Backend Docker Image
+    needs: [detect_backend_changes, be_test_and_coverage]
+    if: needs.detect_backend_changes.outputs.changed == 'true' && (github.event_name == 'workflow_dispatch' || needs.detect_backend_changes.outputs.is_main == 'true')
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    permissions:
+      contents: read
+      packages: write
+    steps:
+      - name: Checkout Code
+        uses: actions/checkout@v4
+        with:
+          repository: ThreadOps/threadops
+          token: ${{ secrets.PRIVATE_REPO_TOKEN }}
+          ref: ${{ needs.detect_backend_changes.outputs.sha }}
+
+      - name: Set up Docker Buildx
+        uses: docker/setup-buildx-action@v3
+
+      - name: Log in to GHCR
+        uses: docker/login-action@v3
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+
+      - name: Build & Push Backend Image
+        uses: docker/build-push-action@v6
+        with:
+          context: ./backend
+          target: runtime
+          push: true
+          tags: ghcr.io/threadops/threadops-backend:${{ needs.detect_backend_changes.outputs.sha }}
+          cache-from: type=gha
+          cache-to: type=gha,mode=max
+
+      - name: Summary
+        run: |
+          {
+            echo "### Backend Image Published"
+            echo ""
+            echo "\`ghcr.io/threadops/threadops-backend:${{ needs.detect_backend_changes.outputs.sha }}\`"
+          } >> "$GITHUB_STEP_SUMMARY"
+
+  be_deploy_testing:
+    name: 🚀 Backend Deploy Test
+    needs: [detect_backend_changes, be_test_and_coverage]
+    if: needs.detect_backend_changes.outputs.changed == 'true' && (github.event_name == 'workflow_dispatch' || needs.detect_backend_changes.outputs.is_main == 'true')
+    runs-on: ubuntu-latest
+    concurrency:
+      group: backend-test-server
+      cancel-in-progress: false
+    timeout-minutes: 15
+    environment: development
+    env:
+      TESTING_HEALTH_URL: https://test-api.threadops.in/actuator/health
+    steps:
+      - name: Download Backend JAR
+        uses: actions/download-artifact@v4
+        with:
+          name: combined-be-jar
+          path: ./dist
+
+      - name: Deploy JAR and verify health on Test Server
+        env:
+          SSH_KEY: ${{ secrets.OCI_SSH_KEY }}
+          HOST: ${{ secrets.TEST_SERVER_HOST }}
+        run: |
+          mkdir -p ~/.ssh
+          printf '%s\n' "$SSH_KEY" > ~/.ssh/id_rsa
+          chmod 600 ~/.ssh/id_rsa
+          echo "Uploading backend JAR to test server..."
+          scp -o BatchMode=yes -o StrictHostKeyChecking=accept-new -o ConnectTimeout=30 ./dist/api-*.jar "ubuntu@${HOST}":/home/ubuntu/threadops/app.jar
+          echo "Connecting to test server to restart backend..."
+          ssh -o BatchMode=yes -o StrictHostKeyChecking=accept-new -o ConnectTimeout=30 -o ServerAliveInterval=15 -o ServerAliveCountMax=8 "ubuntu@${HOST}" '
+            set -e
+            cd /home/ubuntu/threadops
+            echo "Stopping old backend container to free up memory..."
+            sudo docker compose stop backend || true
+            echo "Building and starting new backend container..."
+            sudo docker compose up -d --build backend
+            echo "Pruning dangling images..."
+            sudo docker image prune -f
+            echo "Waiting for backend to report healthy..."
+            elapsed=0
+            until sudo docker exec threadops-caddy wget -qO- http://backend:8080/actuator/health 2>/dev/null | grep -q "UP"; do
+              if [ $elapsed -ge 480 ]; then
+                echo "::error::Backend did not report UP within 480s."
+                sudo docker logs --tail 50 threadops-backend
+                exit 1
+              fi
+              sleep 10
+              elapsed=$((elapsed + 10))
+              echo "  still starting... ${elapsed}s"
+            done
+            echo "Backend is healthy after ${elapsed}s."
+          '
+
+      - name: Summary
+        run: |
+          {
+            echo "### Backend Testing Environment Deployed"
+            echo ""
+            echo "| Service | URL |"
+            echo "| --- | --- |"
+            echo "| Backend URL | https://test-api.threadops.in |"
+          } >> "$GITHUB_STEP_SUMMARY"
+
+  # ---------------------------------------------------------------------------
+  # Frontend Lane (bottom): Detect -> Checks -> Coverage Gate -> Test (Vercel)
   # ---------------------------------------------------------------------------
 
   detect_frontend_changes:
@@ -164,129 +578,22 @@ jobs:
             echo "| Shards (unit / lint) | \`${UNIT_TOTAL}\` / \`${LINT_TOTAL}\` |"
           } >> "$GITHUB_STEP_SUMMARY"
 
-  detect_backend_changes:
-    name: 🔍 Backend · Detect Changes & Version
-    if: github.event_name != 'repository_dispatch' || github.event.action != 'deploy-frontend-test'
-    runs-on: ubuntu-latest
-    timeout-minutes: 5
-    outputs:
-      sha: ${{ steps.info.outputs.sha }}
-      version: ${{ steps.info.outputs.version }}
-      is_main: ${{ steps.info.outputs.is_main }}
-      changed: ${{ steps.info.outputs.changed }}
-      it_total: ${{ steps.info.outputs.it_total }}
-      it_matrix: ${{ steps.info.outputs.it_matrix }}
-    steps:
-      - name: Checkout Code
-        uses: actions/checkout@v4
-        with:
-          repository: ThreadOps/threadops
-          token: ${{ secrets.PRIVATE_REPO_TOKEN }}
-          fetch-depth: 0
-          ref: ${{ github.event.client_payload.sha || inputs.ref || 'main' }}
-
-      - name: Detect backend changes, resolve version & size shards
-        id: info
-        env:
-          EVENT_NAME: ${{ github.event_name }}
-          EVENT_ACTION: ${{ github.event.action }}
-          INPUT_SCOPE: ${{ inputs.scope }}
-          PAYLOAD_REF: ${{ github.event.client_payload.ref }}
-          PAYLOAD_BEFORE: ${{ github.event.client_payload.before }}
-          PAYLOAD_FE: ${{ github.event.client_payload.frontend_changed }}
-          PAYLOAD_BE: ${{ github.event.client_payload.backend_changed }}
-        run: |
-          SHA=$(git rev-parse HEAD)
-          git fetch --tags || true
-          VERSION=$(git describe --tags --always --dirty 2>/dev/null || echo "v1.0.0-${SHA:0:7}")
-
-          if [ "$EVENT_NAME" = "workflow_dispatch" ] || [ -z "$PAYLOAD_REF" ] || [ "$PAYLOAD_REF" = "refs/heads/main" ]; then
-            IS_MAIN=true
-          else
-            IS_MAIN=false
-          fi
-
-          FE=false
-          BE=false
-          if [ "$EVENT_NAME" = "workflow_dispatch" ] && [ "$INPUT_SCOPE" != "auto" ]; then
-            case "$INPUT_SCOPE" in
-              both) FE=true; BE=true ;;
-              frontend) FE=false ;;
-              backend) BE=true ;;
-            esac
-          elif [ "$EVENT_NAME" = "repository_dispatch" ] && [ "$EVENT_ACTION" = "deploy-backend-test" ]; then
-            FE=false
-            BE=true
-          elif [ -n "$PAYLOAD_FE" ] || [ -n "$PAYLOAD_BE" ]; then
-            [ "$PAYLOAD_FE" = "true" ] && FE=true
-            [ "$PAYLOAD_BE" = "true" ] && BE=true
-          else
-            BASE=""
-            if [ -n "$PAYLOAD_BEFORE" ] && [ "$PAYLOAD_BEFORE" != "0000000000000000000000000000000000000000" ] && git cat-file -e "${PAYLOAD_BEFORE}^{commit}" 2>/dev/null; then
-              BASE="$PAYLOAD_BEFORE"
-            elif git rev-parse --verify HEAD^1 >/dev/null 2>&1; then
-              BASE="HEAD^1"
-            fi
-
-            if [ -z "$BASE" ]; then
-              echo "No base commit available; running backend."
-              FE=true
-              BE=true
-            else
-              echo "Diffing ${BASE}..${SHA} for ^backend/"
-              CHANGED=$(git diff --name-only "$BASE" "$SHA")
-              printf '%s\n' "$CHANGED"
-              if printf '%s\n' "$CHANGED" | grep -qE '^(web|e2e)/'; then
-                FE=true
-              fi
-              if printf '%s\n' "$CHANGED" | grep -qE '^backend/'; then
-                BE=true
-              fi
-            fi
-          fi
-
-          # Stay within GitHub Free's 20 concurrent runner cap.
-          if [ "$FE" = "true" ] && [ "$BE" = "true" ]; then
-            IT_TOTAL=8
-          else
-            IT_TOTAL=12
-          fi
-
-          IT_MATRIX=$(jq -cn --argjson n "$IT_TOTAL" '[range(1; $n + 1)]')
-
-          {
-            echo "sha=${SHA}"
-            echo "version=${VERSION}"
-            echo "is_main=${IS_MAIN}"
-            echo "changed=${BE}"
-            echo "it_total=${IT_TOTAL}"
-            echo "it_matrix=${IT_MATRIX}"
-          } >> "$GITHUB_OUTPUT"
-
-          {
-            echo "### Backend Change Detection"
-            echo ""
-            echo "| Field | Value |"
-            echo "| --- | --- |"
-            echo "| SHA | \`${SHA}\` |"
-            echo "| Version | \`${VERSION}\` |"
-            echo "| Backend changed | \`${BE}\` |"
-            echo "| Integration shards | \`${IT_TOTAL}\` |"
-          } >> "$GITHUB_STEP_SUMMARY"
-
-  # ---------------------------------------------------------------------------
-  # Frontend track (only when detect_frontend_changes reports changed=true)
-  # ---------------------------------------------------------------------------
-
-  web_typecheck:
-    name: 🧹 Web Typecheck
+  web_unit_tests:
+    name: 🧪 Web Unit (${{ matrix.shard }}/${{ needs.detect_frontend_changes.outputs.unit_total }})
     needs: detect_frontend_changes
     if: needs.detect_frontend_changes.outputs.changed == 'true'
     runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        shard: ${{ fromJSON(needs.detect_frontend_changes.outputs.unit_matrix) }}
     concurrency:
-      group: combined-web-typecheck
+      group: combined-web-unit-${{ matrix.shard }}
       cancel-in-progress: true
-    timeout-minutes: 10
+    timeout-minutes: 15
+    env:
+      SHARD: ${{ matrix.shard }}
+      SHARDS_TOTAL: ${{ needs.detect_frontend_changes.outputs.unit_total }}
     steps:
       - name: Checkout Code
         uses: actions/checkout@v4
@@ -313,19 +620,26 @@ jobs:
         working-directory: ./web
         run: npm ci
 
-      - name: Restore TypeScript incremental cache
-        uses: actions/cache@v4
-        with:
-          path: .ci-cache/tsbuildinfo
-          key: ${{ runner.os }}-node22-tsc-${{ hashFiles('web/package-lock.json', 'web/tsconfig*.json') }}-${{ needs.detect_frontend_changes.outputs.sha }}
-          restore-keys: |
-            ${{ runner.os }}-node22-tsc-${{ hashFiles('web/package-lock.json', 'web/tsconfig*.json') }}-
-
-      - name: Typecheck
+      # Thresholds are enforced across all merged shards in web_unit_coverage.
+      - name: Run Unit Test Shard
         working-directory: ./web
         run: |
-          mkdir -p ../.ci-cache/tsbuildinfo
-          npx tsc -p tsconfig.app.json --noEmit --incremental --tsBuildInfoFile ../.ci-cache/tsbuildinfo/tsconfig.app.tsbuildinfo
+          npx vitest run \
+            --shard="${SHARD}/${SHARDS_TOTAL}" \
+            --coverage \
+            --coverage.reporter=json \
+            --coverage.thresholds.lines=0 \
+            --coverage.thresholds.functions=0 \
+            --coverage.thresholds.branches=0 \
+            --coverage.thresholds.statements=0
+
+      - name: Upload Shard Coverage
+        uses: actions/upload-artifact@v4
+        with:
+          name: combined-web-coverage-shard-${{ matrix.shard }}
+          path: web/coverage/coverage-final.json
+          retention-days: 1
+          if-no-files-found: error
 
   web_lint:
     name: 🧹 Web Lint (${{ matrix.shard }}/${{ needs.detect_frontend_changes.outputs.lint_total }})
@@ -394,22 +708,15 @@ jobs:
           fi
           xargs -r -d '\n' npx eslint --no-warn-ignored --cache --cache-location "../.ci-cache/eslint/.eslintcache-${SHARD}" < /tmp/eslint-files.txt
 
-  web_unit_tests:
-    name: 🧪 Web Unit (${{ matrix.shard }}/${{ needs.detect_frontend_changes.outputs.unit_total }})
+  web_typecheck:
+    name: 🧹 Web Typecheck
     needs: detect_frontend_changes
     if: needs.detect_frontend_changes.outputs.changed == 'true'
     runs-on: ubuntu-latest
-    strategy:
-      fail-fast: false
-      matrix:
-        shard: ${{ fromJSON(needs.detect_frontend_changes.outputs.unit_matrix) }}
     concurrency:
-      group: combined-web-unit-${{ matrix.shard }}
+      group: combined-web-typecheck
       cancel-in-progress: true
-    timeout-minutes: 15
-    env:
-      SHARD: ${{ matrix.shard }}
-      SHARDS_TOTAL: ${{ needs.detect_frontend_changes.outputs.unit_total }}
+    timeout-minutes: 10
     steps:
       - name: Checkout Code
         uses: actions/checkout@v4
@@ -436,26 +743,19 @@ jobs:
         working-directory: ./web
         run: npm ci
 
-      # Thresholds are enforced across all merged shards in web_unit_coverage.
-      - name: Run Unit Test Shard
+      - name: Restore TypeScript incremental cache
+        uses: actions/cache@v4
+        with:
+          path: .ci-cache/tsbuildinfo
+          key: ${{ runner.os }}-node22-tsc-${{ hashFiles('web/package-lock.json', 'web/tsconfig*.json') }}-${{ needs.detect_frontend_changes.outputs.sha }}
+          restore-keys: |
+            ${{ runner.os }}-node22-tsc-${{ hashFiles('web/package-lock.json', 'web/tsconfig*.json') }}-
+
+      - name: Typecheck
         working-directory: ./web
         run: |
-          npx vitest run \
-            --shard="${SHARD}/${SHARDS_TOTAL}" \
-            --coverage \
-            --coverage.reporter=json \
-            --coverage.thresholds.lines=0 \
-            --coverage.thresholds.functions=0 \
-            --coverage.thresholds.branches=0 \
-            --coverage.thresholds.statements=0
-
-      - name: Upload Shard Coverage
-        uses: actions/upload-artifact@v4
-        with:
-          name: combined-web-coverage-shard-${{ matrix.shard }}
-          path: web/coverage/coverage-final.json
-          retention-days: 1
-          if-no-files-found: error
+          mkdir -p ../.ci-cache/tsbuildinfo
+          npx tsc -p tsconfig.app.json --noEmit --incremental --tsBuildInfoFile ../.ci-cache/tsbuildinfo/tsconfig.app.tsbuildinfo
 
   web_unit_coverage:
     name: 🧪 Web Coverage Gate
@@ -592,7 +892,7 @@ jobs:
 
   web_deploy_testing:
     name: 🚀 Web Deploy Test (Vercel)
-    needs: [detect_frontend_changes, web_typecheck, web_lint, web_unit_coverage]
+    needs: [detect_frontend_changes, web_unit_coverage, web_lint, web_typecheck]
     if: needs.detect_frontend_changes.outputs.changed == 'true' && (github.event_name == 'workflow_dispatch' || needs.detect_frontend_changes.outputs.is_main == 'true')
     runs-on: ubuntu-latest
     concurrency:
@@ -646,316 +946,12 @@ jobs:
           } >> "$GITHUB_STEP_SUMMARY"
 
   # ---------------------------------------------------------------------------
-  # Backend track (only when detect_backend_changes reports changed=true)
-  # ---------------------------------------------------------------------------
-
-  be_unit_tests:
-    name: 🧪 Backend Unit & Checkstyle
-    needs: detect_backend_changes
-    if: needs.detect_backend_changes.outputs.changed == 'true'
-    runs-on: ubuntu-latest
-    concurrency:
-      group: combined-be-unit
-      cancel-in-progress: true
-    timeout-minutes: 15
-    steps:
-      - name: Checkout Code
-        uses: actions/checkout@v4
-        with:
-          repository: ThreadOps/threadops
-          token: ${{ secrets.PRIVATE_REPO_TOKEN }}
-          ref: ${{ needs.detect_backend_changes.outputs.sha }}
-
-      - name: Set up JDK 25
-        uses: actions/setup-java@v5
-        with:
-          java-version: '25'
-          distribution: 'temurin'
-          cache: 'maven'
-
-      # Checkstyle runs once here; integration shards skip it with -Dcheckstyle.skip=true.
-      - name: Run Unit Tests
-        working-directory: ./backend
-        run: ./mvnw -B test
-
-      - name: Upload Surefire Reports
-        if: always()
-        uses: actions/upload-artifact@v4
-        with:
-          name: combined-be-surefire-reports
-          path: backend/target/surefire-reports/
-          retention-days: 7
-          if-no-files-found: ignore
-
-      - name: Upload Coverage Data
-        uses: actions/upload-artifact@v4
-        with:
-          name: combined-be-coverage-unit
-          path: backend/target/jacoco.exec
-          retention-days: 1
-          if-no-files-found: error
-
-  be_integration_tests:
-    name: 🧪 Backend IT (${{ matrix.group }}/${{ needs.detect_backend_changes.outputs.it_total }})
-    needs: detect_backend_changes
-    if: needs.detect_backend_changes.outputs.changed == 'true'
-    runs-on: ubuntu-latest
-    strategy:
-      fail-fast: false
-      matrix:
-        group: ${{ fromJSON(needs.detect_backend_changes.outputs.it_matrix) }}
-    concurrency:
-      group: combined-be-it-${{ matrix.group }}
-      cancel-in-progress: true
-    timeout-minutes: 20
-    env:
-      GROUP: ${{ matrix.group }}
-      GROUPS_TOTAL: ${{ needs.detect_backend_changes.outputs.it_total }}
-    steps:
-      - name: Checkout Code
-        uses: actions/checkout@v4
-        with:
-          repository: ThreadOps/threadops
-          token: ${{ secrets.PRIVATE_REPO_TOKEN }}
-          ref: ${{ needs.detect_backend_changes.outputs.sha }}
-
-      - name: Set up JDK 25
-        uses: actions/setup-java@v5
-        with:
-          java-version: '25'
-          distribution: 'temurin'
-          cache: 'maven'
-
-      - name: Run Integration Test Shard
-        working-directory: ./backend
-        run: |
-          # Stripe heavy migration ITs separately from Spring ITs so they spread evenly across shards.
-          {
-            find src/test/java/com/threadops/api/migration -name '*IT.java' 2>/dev/null | LC_ALL=C sort
-            find src/test/java -name '*IT.java' -not -path 'src/test/java/com/threadops/api/migration/*' | LC_ALL=C sort
-          } | awk -v group="$GROUP" -v total="$GROUPS_TOTAL" 'NR % total == group % total' \
-            | sed -e 's#^src/test/java/##' -e 's#\.java$##' -e 's#/#.#g' > test-group.txt
-          expected=$(wc -l < test-group.txt)
-          echo "Running ${expected} integration test classes (shard ${GROUP} of ${GROUPS_TOTAL})"
-          ./mvnw -B verify -Dcheckstyle.skip=true -Dtest=NoUnitTests -Dsurefire.failIfNoSpecifiedTests=false \
-            -Dit.test="$(paste -sd, test-group.txt)" -Djacoco.haltOnFailure=false
-          ran=$(find target/failsafe-reports -name 'TEST-*.xml' | wc -l)
-          if [ "$ran" -ne "$expected" ]; then
-            echo "::error::Expected ${expected} test classes but ${ran} ran."
-            exit 1
-          fi
-
-      - name: Upload Failsafe Reports
-        if: always()
-        uses: actions/upload-artifact@v4
-        with:
-          name: combined-be-failsafe-reports-${{ matrix.group }}
-          path: backend/target/failsafe-reports/
-          retention-days: 7
-          if-no-files-found: ignore
-
-      - name: Upload Coverage Data
-        uses: actions/upload-artifact@v4
-        with:
-          name: combined-be-coverage-integration-${{ matrix.group }}
-          path: backend/target/jacoco-it.exec
-          retention-days: 1
-          if-no-files-found: error
-
-  be_test_and_coverage:
-    name: 🧪 Backend Coverage & Package
-    needs: [detect_backend_changes, be_unit_tests, be_integration_tests]
-    if: needs.detect_backend_changes.outputs.changed == 'true'
-    runs-on: ubuntu-latest
-    concurrency:
-      group: combined-be-coverage
-      cancel-in-progress: true
-    timeout-minutes: 15
-    steps:
-      - name: Checkout Code
-        uses: actions/checkout@v4
-        with:
-          repository: ThreadOps/threadops
-          token: ${{ secrets.PRIVATE_REPO_TOKEN }}
-          ref: ${{ needs.detect_backend_changes.outputs.sha }}
-
-      - name: Set up JDK 25
-        uses: actions/setup-java@v5
-        with:
-          java-version: '25'
-          distribution: 'temurin'
-          cache: 'maven'
-
-      - name: Download Coverage Data
-        uses: actions/download-artifact@v4
-        with:
-          pattern: combined-be-coverage-*
-          path: ./coverage
-
-      - name: Check Coverage and Build the JAR
-        working-directory: ./backend
-        run: |
-          mkdir -p target
-          cp ../coverage/combined-be-coverage-unit/jacoco.exec target/jacoco.exec
-          cat ../coverage/combined-be-coverage-integration-*/jacoco-it.exec > target/jacoco-it.exec
-          ./mvnw -B verify -Dcheckstyle.skip=true -DskipTests
-
-      - name: Publish Backend Coverage Summary
-        if: always()
-        run: |
-          if [ ! -f backend/target/site/jacoco/jacoco.csv ]; then
-            exit 0
-          fi
-          awk -F',' '
-            NR > 1 {
-              lm += $8; lc += $9
-              bm += $6; bc += $7
-            }
-            END {
-              lt = lm + lc; bt = bm + bc
-              lp = (lt > 0) ? sprintf("%.2f%%", (lc / lt) * 100) : "n/a"
-              bp = (bt > 0) ? sprintf("%.2f%%", (bc / bt) * 100) : "n/a"
-              print "### Backend Coverage (Merged JaCoCo)"
-              print ""
-              print "| Metric | Covered | Total | Actual |"
-              print "| --- | --- | --- | --- |"
-              print "| Lines | " lc " | " lt " | " lp " |"
-              print "| Branches | " bc " | " bt " | " bp " |"
-            }
-          ' backend/target/site/jacoco/jacoco.csv >> "$GITHUB_STEP_SUMMARY"
-
-      - name: Upload JaCoCo Coverage Report
-        if: always()
-        uses: actions/upload-artifact@v4
-        with:
-          name: backend-jacoco-report
-          path: backend/target/site/jacoco/
-          retention-days: 7
-          if-no-files-found: ignore
-
-      - name: Upload Backend JAR
-        uses: actions/upload-artifact@v4
-        with:
-          name: combined-be-jar
-          path: backend/target/api-*.jar
-          retention-days: 1
-
-  be_deploy_testing:
-    name: 🚀 Backend Deploy Test
-    needs: [detect_backend_changes, be_test_and_coverage]
-    if: needs.detect_backend_changes.outputs.changed == 'true' && (github.event_name == 'workflow_dispatch' || needs.detect_backend_changes.outputs.is_main == 'true')
-    runs-on: ubuntu-latest
-    concurrency:
-      group: backend-test-server
-      cancel-in-progress: false
-    timeout-minutes: 15
-    environment: development
-    env:
-      TESTING_HEALTH_URL: https://test-api.threadops.in/actuator/health
-    steps:
-      - name: Download Backend JAR
-        uses: actions/download-artifact@v4
-        with:
-          name: combined-be-jar
-          path: ./dist
-
-      - name: Deploy JAR and verify health on Test Server
-        env:
-          SSH_KEY: ${{ secrets.OCI_SSH_KEY }}
-          HOST: ${{ secrets.TEST_SERVER_HOST }}
-        run: |
-          mkdir -p ~/.ssh
-          printf '%s\n' "$SSH_KEY" > ~/.ssh/id_rsa
-          chmod 600 ~/.ssh/id_rsa
-          echo "Uploading backend JAR to test server..."
-          scp -o BatchMode=yes -o StrictHostKeyChecking=accept-new -o ConnectTimeout=30 ./dist/api-*.jar "ubuntu@${HOST}":/home/ubuntu/threadops/app.jar
-          echo "Connecting to test server to restart backend..."
-          ssh -o BatchMode=yes -o StrictHostKeyChecking=accept-new -o ConnectTimeout=30 -o ServerAliveInterval=15 -o ServerAliveCountMax=8 "ubuntu@${HOST}" '
-            set -e
-            cd /home/ubuntu/threadops
-            echo "Stopping old backend container to free up memory..."
-            sudo docker compose stop backend || true
-            echo "Building and starting new backend container..."
-            sudo docker compose up -d --build backend
-            echo "Pruning dangling images..."
-            sudo docker image prune -f
-            echo "Waiting for backend to report healthy..."
-            elapsed=0
-            until sudo docker exec threadops-caddy wget -qO- http://backend:8080/actuator/health 2>/dev/null | grep -q "UP"; do
-              if [ $elapsed -ge 480 ]; then
-                echo "::error::Backend did not report UP within 480s."
-                sudo docker logs --tail 50 threadops-backend
-                exit 1
-              fi
-              sleep 10
-              elapsed=$((elapsed + 10))
-              echo "  still starting... ${elapsed}s"
-            done
-            echo "Backend is healthy after ${elapsed}s."
-          '
-
-      - name: Summary
-        run: |
-          {
-            echo "### Backend Testing Environment Deployed"
-            echo ""
-            echo "| Service | URL |"
-            echo "| --- | --- |"
-            echo "| Backend URL | https://test-api.threadops.in |"
-          } >> "$GITHUB_STEP_SUMMARY"
-
-  be_build_image:
-    name: 📦 Backend Docker Image
-    needs: [detect_backend_changes, be_test_and_coverage]
-    if: needs.detect_backend_changes.outputs.changed == 'true' && (github.event_name == 'workflow_dispatch' || needs.detect_backend_changes.outputs.is_main == 'true')
-    runs-on: ubuntu-latest
-    timeout-minutes: 20
-    permissions:
-      contents: read
-      packages: write
-    steps:
-      - name: Checkout Code
-        uses: actions/checkout@v4
-        with:
-          repository: ThreadOps/threadops
-          token: ${{ secrets.PRIVATE_REPO_TOKEN }}
-          ref: ${{ needs.detect_backend_changes.outputs.sha }}
-
-      - name: Set up Docker Buildx
-        uses: docker/setup-buildx-action@v3
-
-      - name: Log in to GHCR
-        uses: docker/login-action@v3
-        with:
-          registry: ghcr.io
-          username: ${{ github.actor }}
-          password: ${{ secrets.GITHUB_TOKEN }}
-
-      - name: Build & Push Backend Image
-        uses: docker/build-push-action@v6
-        with:
-          context: ./backend
-          target: runtime
-          push: true
-          tags: ghcr.io/threadops/threadops-backend:${{ needs.detect_backend_changes.outputs.sha }}
-          cache-from: type=gha
-          cache-to: type=gha,mode=max
-
-      - name: Summary
-        run: |
-          {
-            echo "### Backend Image Published"
-            echo ""
-            echo "\`ghcr.io/threadops/threadops-backend:${{ needs.detect_backend_changes.outputs.sha }}\`"
-          } >> "$GITHUB_STEP_SUMMARY"
-
-  # ---------------------------------------------------------------------------
-  # Single review-gated production approval covering changed apps + backup
+  # Single Approval Gate (covers changed apps, backup, and cache purge)
   # ---------------------------------------------------------------------------
 
   approve_production:
     name: ✅ Production Approval Gate
-    needs: [detect_frontend_changes, detect_backend_changes, web_deploy_testing, be_deploy_testing, be_build_image]
+    needs: [detect_backend_changes, be_build_image, be_deploy_testing, detect_frontend_changes, web_deploy_testing]
     # Uses !cancelled() so skipped jobs for an unchanged app do not skip approval.
     # Holds no concurrency lock so waiting never blocks 1_Combined_Deploy_Prod_Direct.
     if: >-
@@ -1003,6 +999,251 @@ jobs:
             echo "| Frontend | \`${FE}\` | \`${FE_SHA}\` |"
             echo "| Backend | \`${BE}\` | \`${BE_SHA}\` |"
           } >> "$GITHUB_STEP_SUMMARY"
+
+  # ---------------------------------------------------------------------------
+  # Production Backend Lane (primary health-verified before standby backup)
+  # ---------------------------------------------------------------------------
+
+  deploy_prod_backend:
+    name: 🚀 Deploy Backend Prod
+    needs: [detect_backend_changes, approve_production]
+    if: needs.detect_backend_changes.outputs.changed == 'true'
+    runs-on: ubuntu-latest
+    timeout-minutes: 25
+    concurrency:
+      group: backend-production
+      cancel-in-progress: false
+    environment:
+      name: production-direct
+      url: https://${{ vars.PROD_DOMAIN || 'app.threadops.in' }}
+    permissions:
+      contents: read
+      packages: write
+    env:
+      BACKEND_REPO: ghcr.io/threadops/threadops-backend
+      SHA: ${{ needs.detect_backend_changes.outputs.sha }}
+      DOCKER_CLI_EXPERIMENTAL: enabled
+    steps:
+      - name: Set up Docker Buildx
+        uses: docker/setup-buildx-action@v3
+
+      - name: Log in to GHCR
+        uses: docker/login-action@v3
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+
+      - name: Snapshot current backend :production as :production-previous
+        run: |
+          if docker manifest inspect "${BACKEND_REPO}:production" > /dev/null 2>&1; then
+            docker buildx imagetools create --tag "${BACKEND_REPO}:production-previous" "${BACKEND_REPO}:production"
+            echo "Snapshotted ${BACKEND_REPO}:production -> ${BACKEND_REPO}:production-previous"
+          else
+            echo "No existing ${BACKEND_REPO}:production tag — first deploy, nothing to snapshot."
+          fi
+
+      - name: Retag backend :production
+        run: |
+          docker buildx imagetools create --tag "${BACKEND_REPO}:production" "${BACKEND_REPO}:${SHA}"
+          echo "### Promoting backend ${SHA} to production" >> "$GITHUB_STEP_SUMMARY"
+
+      - name: Trigger Coolify deploy (Backend-PROD)
+        id: coolify
+        env:
+          COOLIFY_WEBHOOK: ${{ secrets.COOLIFY_WEBHOOK_BACKEND }}
+          COOLIFY_TOKEN: ${{ secrets.COOLIFY_TOKEN }}
+        run: |
+          if [ -z "$COOLIFY_WEBHOOK" ]; then
+            echo "::error::Secret COOLIFY_WEBHOOK_BACKEND is not set in GitHub environment 'production-direct'."
+            exit 1
+          fi
+          COOLIFY_WEBHOOK=$(printf '%s' "$COOLIFY_WEBHOOK" | tr -d "\r\n\"' ")
+          COOLIFY_TOKEN=$(printf '%s' "$COOLIFY_TOKEN" | tr -d "\r\n\"' ")
+          case "$COOLIFY_WEBHOOK" in
+            https://*|http://*) ;;
+            *)
+              echo "::error::COOLIFY_WEBHOOK_BACKEND must be the full Deploy Webhook URL starting with https:// (got ${#COOLIFY_WEBHOOK} chars that do not)."
+              exit 1
+              ;;
+          esac
+          if [ -n "$COOLIFY_TOKEN" ]; then
+            RESPONSE=$(curl --fail --silent --show-error --request POST "$COOLIFY_WEBHOOK" \
+              --header "Authorization: Bearer ${COOLIFY_TOKEN}")
+          else
+            RESPONSE=$(curl --fail --silent --show-error --request POST "$COOLIFY_WEBHOOK")
+          fi
+          echo "Coolify response: ${RESPONSE}"
+          DEPLOYMENT_UUID=$(printf '%s' "$RESPONSE" | jq -r '.deployments[0].deployment_uuid // empty' 2>/dev/null || true)
+          echo "deployment_uuid=${DEPLOYMENT_UUID}" >> "$GITHUB_OUTPUT"
+          echo "Coolify deployment triggered successfully."
+
+      - name: Wait for Coolify deploy to finish (Backend-PROD)
+        env:
+          COOLIFY_WEBHOOK: ${{ secrets.COOLIFY_WEBHOOK_BACKEND }}
+          COOLIFY_TOKEN: ${{ secrets.COOLIFY_TOKEN }}
+          DEPLOYMENT_UUID: ${{ steps.coolify.outputs.deployment_uuid }}
+        run: |
+          COOLIFY_WEBHOOK=$(printf '%s' "$COOLIFY_WEBHOOK" | tr -d "\r\n\"' ")
+          COOLIFY_TOKEN=$(printf '%s' "$COOLIFY_TOKEN" | tr -d "\r\n\"' ")
+          if [ -z "$DEPLOYMENT_UUID" ] || [ -z "$COOLIFY_TOKEN" ]; then
+            echo "::warning::No Coolify deployment id or token; cannot poll status. Waiting a fixed 240s instead."
+            sleep 240
+            exit 0
+          fi
+          COOLIFY_BASE="${COOLIFY_WEBHOOK%%/api/v1/*}"
+          elapsed=0
+          while true; do
+            CODE=$(curl --silent --show-error --max-time 20 --output coolify-status.json --write-out '%{http_code}' \
+              --header "Authorization: Bearer ${COOLIFY_TOKEN}" \
+              "${COOLIFY_BASE}/api/v1/deployments/${DEPLOYMENT_UUID}" || echo 000)
+            if [ "$CODE" = 401 ] || [ "$CODE" = 403 ]; then
+              echo "::warning::The Coolify token cannot read deploy status (HTTP ${CODE}); give it the read permission. Waiting a fixed 240s instead."
+              sleep 240
+              break
+            fi
+            STATUS=$(jq -r '.status // "unknown"' coolify-status.json 2>/dev/null || echo unknown)
+            echo "  Coolify status: ${STATUS} (HTTP ${CODE}, ${elapsed}s)"
+            case "$STATUS" in
+              finished) echo "Production deploy finished after ${elapsed}s."; break ;;
+              failed|cancelled*) echo "::error::Coolify deployment ${STATUS}. Backup not touched."; exit 1 ;;
+            esac
+            if [ $elapsed -ge 900 ]; then
+              echo "::error::Coolify deployment did not finish within 900s. Backup not touched."
+              exit 1
+            fi
+            sleep 10
+            elapsed=$((elapsed + 10))
+          done
+
+      # Confirm the primary backend itself is healthy and serving through the failover Worker
+      # before the backup job restarts the standby (handles Coolify 401/403 blind waits too).
+      - name: Verify primary backend is healthy before touching backup
+        env:
+          HEALTH_URL: https://${{ vars.PROD_DOMAIN || 'app.threadops.in' }}/api/v1/health/live
+        run: |
+          elapsed=0
+          while [ $elapsed -le 180 ]; do
+            hdr="$(curl -sS --max-time 20 -o /dev/null -D - -w '%{http_code}' "$HEALTH_URL" | tr -d '\r' || true)"
+            code="$(printf '%s\n' "$hdr" | tail -n1)"
+            origin="$(printf '%s\n' "$hdr" | grep -i '^x-threadops-origin:' | head -n1 | cut -d: -f2- | xargs || true)"
+            echo "  Health check: HTTP ${code}, x-threadops-origin=${origin:-missing} (${elapsed}s)"
+            if [ "$code" = "200" ] && [ "$origin" = "primary" ]; then
+              echo "Primary backend is healthy and actively serving traffic. Safe to update backup."
+              exit 0
+            fi
+            sleep 5
+            elapsed=$((elapsed + 5))
+          done
+          echo "::error::Primary backend did not verify healthy via ${HEALTH_URL} (expected HTTP 200 with x-threadops-origin: primary) within 180s. Backup NOT touched."
+          exit 1
+
+      - name: Summary
+        run: |
+          {
+            echo "### ✅ Backend Production Deployed (Coolify Primary)"
+            echo ""
+            echo "| Field | Value |"
+            echo "| --- | --- |"
+            echo "| SHA | \`${SHA}\` |"
+            echo "| Backend image | \`${BACKEND_REPO}:production\` (-> ${SHA}) |"
+            echo "| Target resource | Coolify \`Backend-PROD\` |"
+            echo "| Status | Deployed; see the Deploy Backend Backup job for the backup |"
+          } >> "$GITHUB_STEP_SUMMARY"
+
+  deploy_prod_backup:
+    name: 🛟 Deploy Backend Backup
+    needs: [detect_backend_changes, deploy_prod_backend]
+    if: needs.detect_backend_changes.outputs.changed == 'true'
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    concurrency:
+      group: backend-backup
+      cancel-in-progress: false
+    environment:
+      name: production-direct
+    permissions:
+      contents: read
+      packages: read
+    env:
+      BACKEND_REPO: ghcr.io/threadops/threadops-backend
+      SHA: ${{ needs.detect_backend_changes.outputs.sha }}
+      BACKUP_SERVER_HOST: ${{ secrets.BACKUP_SERVER_HOST }}
+    steps:
+      - name: Backup secrets missing
+        if: env.BACKUP_SERVER_HOST == ''
+        run: |
+          echo "::error::BACKUP_SERVER_HOST is not set on environment 'production-direct'; the backup still runs the previous build."
+          exit 1
+
+      - name: Log in to GHCR
+        uses: docker/login-action@v3
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+
+      - name: Take Backend JAR for Backup Standby from the image
+        run: |
+          mkdir -p ./dist-backup
+          container=$(docker create "${BACKEND_REPO}:${SHA}")
+          docker cp "${container}:/app/app.jar" "./dist-backup/api-${SHA}.jar"
+          docker rm "${container}" > /dev/null
+
+      - name: Deploy JAR and verify health on Backup Standby Server
+        id: backup
+        if: env.BACKUP_SERVER_HOST != ''
+        timeout-minutes: 25
+        env:
+          SSH_KEY: ${{ secrets.OCI_SSH_KEY }}
+          HOST: ${{ env.BACKUP_SERVER_HOST }}
+        run: |
+          mkdir -p ~/.ssh
+          printf '%s\n' "$SSH_KEY" > ~/.ssh/id_rsa
+          chmod 600 ~/.ssh/id_rsa
+          scp -o StrictHostKeyChecking=no ./dist-backup/api-*.jar "ubuntu@${HOST}":/home/ubuntu/threadops/app.jar
+          ssh -o StrictHostKeyChecking=no -o ServerAliveInterval=15 -o ServerAliveCountMax=8 "ubuntu@${HOST}" '
+            set -e
+            cd /home/ubuntu/threadops
+            sudo docker compose up -d --build
+            echo "Waiting for backup backend to report healthy..."
+            elapsed=0
+            until sudo docker exec threadops-caddy wget -qO- http://backend:8080/actuator/health 2>/dev/null | grep -q "UP"; do
+              if [ $elapsed -ge 900 ]; then
+                echo "::error::Backup backend did not report UP within 900s."
+                sudo docker logs --tail 50 threadops-backend
+                exit 1
+              fi
+              sleep 10
+              elapsed=$((elapsed + 10))
+              echo "  still starting... ${elapsed}s"
+            done
+            echo "Backup backend is healthy after ${elapsed}s."
+          '
+
+      - name: Backup Summary
+        if: always() && env.BACKUP_SERVER_HOST != ''
+        env:
+          BACKUP_OUTCOME: ${{ steps.backup.outcome }}
+        run: |
+          if [ "$BACKUP_OUTCOME" = "success" ]; then
+            STATUS="Docker container rebuilt & healthy"
+          else
+            STATUS="⚠️ Backup deploy ${BACKUP_OUTCOME}; production is live, check the Oracle standby"
+            echo "::warning::Backup standby deploy ${BACKUP_OUTCOME}. Production is unaffected."
+          fi
+          {
+            echo "### Backend Backup (Oracle Standby)"
+            echo ""
+            echo "| Field | Value |"
+            echo "| --- | --- |"
+            echo "| SHA | \`${SHA}\` |"
+            echo "| Status | ${STATUS} |"
+          } >> "$GITHUB_STEP_SUMMARY"
+
+  # ---------------------------------------------------------------------------
+  # Production Frontend Lane (Pages deploy -> purge -> /assets/* smoke test)
+  # ---------------------------------------------------------------------------
 
   deploy_prod_frontend:
     name: 🚀 Deploy Frontend Prod (Cloudflare Pages)
@@ -1251,241 +1492,4 @@ jobs:
             echo "| SHA | \`${SHA}\` |"
             echo "| Purge Status | ${PURGE_STATUS} |"
             echo "| Asset Smoke Test | ${SMOKE_STATUS} |"
-          } >> "$GITHUB_STEP_SUMMARY"
-
-  deploy_prod_backend:
-    name: 🚀 Deploy Backend Prod
-    needs: [detect_backend_changes, approve_production]
-    if: needs.detect_backend_changes.outputs.changed == 'true'
-    runs-on: ubuntu-latest
-    timeout-minutes: 25
-    concurrency:
-      group: backend-production
-      cancel-in-progress: false
-    environment:
-      name: production-direct
-      url: https://${{ vars.PROD_DOMAIN || 'app.threadops.in' }}
-    permissions:
-      contents: read
-      packages: write
-    env:
-      BACKEND_REPO: ghcr.io/threadops/threadops-backend
-      SHA: ${{ needs.detect_backend_changes.outputs.sha }}
-      DOCKER_CLI_EXPERIMENTAL: enabled
-    steps:
-      - name: Set up Docker Buildx
-        uses: docker/setup-buildx-action@v3
-
-      - name: Log in to GHCR
-        uses: docker/login-action@v3
-        with:
-          registry: ghcr.io
-          username: ${{ github.actor }}
-          password: ${{ secrets.GITHUB_TOKEN }}
-
-      - name: Snapshot current backend :production as :production-previous
-        run: |
-          if docker manifest inspect "${BACKEND_REPO}:production" > /dev/null 2>&1; then
-            docker buildx imagetools create --tag "${BACKEND_REPO}:production-previous" "${BACKEND_REPO}:production"
-            echo "Snapshotted ${BACKEND_REPO}:production -> ${BACKEND_REPO}:production-previous"
-          else
-            echo "No existing ${BACKEND_REPO}:production tag — first deploy, nothing to snapshot."
-          fi
-
-      - name: Retag backend :production
-        run: |
-          docker buildx imagetools create --tag "${BACKEND_REPO}:production" "${BACKEND_REPO}:${SHA}"
-          echo "### Promoting backend ${SHA} to production" >> "$GITHUB_STEP_SUMMARY"
-
-      - name: Trigger Coolify deploy (Backend-PROD)
-        id: coolify
-        env:
-          COOLIFY_WEBHOOK: ${{ secrets.COOLIFY_WEBHOOK_BACKEND }}
-          COOLIFY_TOKEN: ${{ secrets.COOLIFY_TOKEN }}
-        run: |
-          if [ -z "$COOLIFY_WEBHOOK" ]; then
-            echo "::error::Secret COOLIFY_WEBHOOK_BACKEND is not set in GitHub environment 'production-direct'."
-            exit 1
-          fi
-          COOLIFY_WEBHOOK=$(printf '%s' "$COOLIFY_WEBHOOK" | tr -d "\r\n\"' ")
-          COOLIFY_TOKEN=$(printf '%s' "$COOLIFY_TOKEN" | tr -d "\r\n\"' ")
-          case "$COOLIFY_WEBHOOK" in
-            https://*|http://*) ;;
-            *)
-              echo "::error::COOLIFY_WEBHOOK_BACKEND must be the full Deploy Webhook URL starting with https:// (got ${#COOLIFY_WEBHOOK} chars that do not)."
-              exit 1
-              ;;
-          esac
-          if [ -n "$COOLIFY_TOKEN" ]; then
-            RESPONSE=$(curl --fail --silent --show-error --request POST "$COOLIFY_WEBHOOK" \
-              --header "Authorization: Bearer ${COOLIFY_TOKEN}")
-          else
-            RESPONSE=$(curl --fail --silent --show-error --request POST "$COOLIFY_WEBHOOK")
-          fi
-          echo "Coolify response: ${RESPONSE}"
-          DEPLOYMENT_UUID=$(printf '%s' "$RESPONSE" | jq -r '.deployments[0].deployment_uuid // empty' 2>/dev/null || true)
-          echo "deployment_uuid=${DEPLOYMENT_UUID}" >> "$GITHUB_OUTPUT"
-          echo "Coolify deployment triggered successfully."
-
-      - name: Wait for Coolify deploy to finish (Backend-PROD)
-        env:
-          COOLIFY_WEBHOOK: ${{ secrets.COOLIFY_WEBHOOK_BACKEND }}
-          COOLIFY_TOKEN: ${{ secrets.COOLIFY_TOKEN }}
-          DEPLOYMENT_UUID: ${{ steps.coolify.outputs.deployment_uuid }}
-        run: |
-          COOLIFY_WEBHOOK=$(printf '%s' "$COOLIFY_WEBHOOK" | tr -d "\r\n\"' ")
-          COOLIFY_TOKEN=$(printf '%s' "$COOLIFY_TOKEN" | tr -d "\r\n\"' ")
-          if [ -z "$DEPLOYMENT_UUID" ] || [ -z "$COOLIFY_TOKEN" ]; then
-            echo "::warning::No Coolify deployment id or token; cannot poll status. Waiting a fixed 240s instead."
-            sleep 240
-            exit 0
-          fi
-          COOLIFY_BASE="${COOLIFY_WEBHOOK%%/api/v1/*}"
-          elapsed=0
-          while true; do
-            CODE=$(curl --silent --show-error --max-time 20 --output coolify-status.json --write-out '%{http_code}' \
-              --header "Authorization: Bearer ${COOLIFY_TOKEN}" \
-              "${COOLIFY_BASE}/api/v1/deployments/${DEPLOYMENT_UUID}" || echo 000)
-            if [ "$CODE" = 401 ] || [ "$CODE" = 403 ]; then
-              echo "::warning::The Coolify token cannot read deploy status (HTTP ${CODE}); give it the read permission. Waiting a fixed 240s instead."
-              sleep 240
-              break
-            fi
-            STATUS=$(jq -r '.status // "unknown"' coolify-status.json 2>/dev/null || echo unknown)
-            echo "  Coolify status: ${STATUS} (HTTP ${CODE}, ${elapsed}s)"
-            case "$STATUS" in
-              finished) echo "Production deploy finished after ${elapsed}s."; break ;;
-              failed|cancelled*) echo "::error::Coolify deployment ${STATUS}. Backup not touched."; exit 1 ;;
-            esac
-            if [ $elapsed -ge 900 ]; then
-              echo "::error::Coolify deployment did not finish within 900s. Backup not touched."
-              exit 1
-            fi
-            sleep 10
-            elapsed=$((elapsed + 10))
-          done
-
-      # Confirm the primary backend itself is healthy and serving through the failover Worker
-      # before the backup job restarts the standby (handles Coolify 401/403 blind waits too).
-      - name: Verify primary backend is healthy before touching backup
-        env:
-          HEALTH_URL: https://${{ vars.PROD_DOMAIN || 'app.threadops.in' }}/api/v1/health/live
-        run: |
-          elapsed=0
-          while [ $elapsed -le 180 ]; do
-            hdr="$(curl -sS --max-time 20 -o /dev/null -D - -w '%{http_code}' "$HEALTH_URL" | tr -d '\r' || true)"
-            code="$(printf '%s\n' "$hdr" | tail -n1)"
-            origin="$(printf '%s\n' "$hdr" | grep -i '^x-threadops-origin:' | head -n1 | cut -d: -f2- | xargs || true)"
-            echo "  Health check: HTTP ${code}, x-threadops-origin=${origin:-missing} (${elapsed}s)"
-            if [ "$code" = "200" ] && [ "$origin" = "primary" ]; then
-              echo "Primary backend is healthy and actively serving traffic. Safe to update backup."
-              exit 0
-            fi
-            sleep 5
-            elapsed=$((elapsed + 5))
-          done
-          echo "::error::Primary backend did not verify healthy via ${HEALTH_URL} (expected HTTP 200 with x-threadops-origin: primary) within 180s. Backup NOT touched."
-          exit 1
-
-      - name: Summary
-        run: |
-          {
-            echo "### ✅ Backend Production Deployed (Coolify Primary)"
-            echo ""
-            echo "| Field | Value |"
-            echo "| --- | --- |"
-            echo "| SHA | \`${SHA}\` |"
-            echo "| Backend image | \`${BACKEND_REPO}:production\` (-> ${SHA}) |"
-            echo "| Target resource | Coolify \`Backend-PROD\` |"
-            echo "| Status | Deployed; see the Deploy Backend Backup job for the backup |"
-          } >> "$GITHUB_STEP_SUMMARY"
-
-  deploy_prod_backup:
-    name: 🛟 Deploy Backend Backup
-    needs: [detect_backend_changes, deploy_prod_backend]
-    if: needs.detect_backend_changes.outputs.changed == 'true'
-    runs-on: ubuntu-latest
-    timeout-minutes: 30
-    concurrency:
-      group: backend-backup
-      cancel-in-progress: false
-    environment:
-      name: production-direct
-    permissions:
-      contents: read
-      packages: read
-    env:
-      BACKEND_REPO: ghcr.io/threadops/threadops-backend
-      SHA: ${{ needs.detect_backend_changes.outputs.sha }}
-      BACKUP_SERVER_HOST: ${{ secrets.BACKUP_SERVER_HOST }}
-    steps:
-      - name: Backup secrets missing
-        if: env.BACKUP_SERVER_HOST == ''
-        run: |
-          echo "::error::BACKUP_SERVER_HOST is not set on environment 'production-direct'; the backup still runs the previous build."
-          exit 1
-
-      - name: Log in to GHCR
-        uses: docker/login-action@v3
-        with:
-          registry: ghcr.io
-          username: ${{ github.actor }}
-          password: ${{ secrets.GITHUB_TOKEN }}
-
-      - name: Take Backend JAR for Backup Standby from the image
-        run: |
-          mkdir -p ./dist-backup
-          container=$(docker create "${BACKEND_REPO}:${SHA}")
-          docker cp "${container}:/app/app.jar" "./dist-backup/api-${SHA}.jar"
-          docker rm "${container}" > /dev/null
-
-      - name: Deploy JAR and verify health on Backup Standby Server
-        id: backup
-        if: env.BACKUP_SERVER_HOST != ''
-        timeout-minutes: 25
-        env:
-          SSH_KEY: ${{ secrets.OCI_SSH_KEY }}
-          HOST: ${{ env.BACKUP_SERVER_HOST }}
-        run: |
-          mkdir -p ~/.ssh
-          printf '%s\n' "$SSH_KEY" > ~/.ssh/id_rsa
-          chmod 600 ~/.ssh/id_rsa
-          scp -o StrictHostKeyChecking=no ./dist-backup/api-*.jar "ubuntu@${HOST}":/home/ubuntu/threadops/app.jar
-          ssh -o StrictHostKeyChecking=no -o ServerAliveInterval=15 -o ServerAliveCountMax=8 "ubuntu@${HOST}" '
-            set -e
-            cd /home/ubuntu/threadops
-            sudo docker compose up -d --build
-            echo "Waiting for backup backend to report healthy..."
-            elapsed=0
-            until sudo docker exec threadops-caddy wget -qO- http://backend:8080/actuator/health 2>/dev/null | grep -q "UP"; do
-              if [ $elapsed -ge 900 ]; then
-                echo "::error::Backup backend did not report UP within 900s."
-                sudo docker logs --tail 50 threadops-backend
-                exit 1
-              fi
-              sleep 10
-              elapsed=$((elapsed + 10))
-              echo "  still starting... ${elapsed}s"
-            done
-            echo "Backup backend is healthy after ${elapsed}s."
-          '
-
-      - name: Backup Summary
-        if: always() && env.BACKUP_SERVER_HOST != ''
-        env:
-          BACKUP_OUTCOME: ${{ steps.backup.outcome }}
-        run: |
-          if [ "$BACKUP_OUTCOME" = "success" ]; then
-            STATUS="Docker container rebuilt & healthy"
-          else
-            STATUS="⚠️ Backup deploy ${BACKUP_OUTCOME}; production is live, check the Oracle standby"
-            echo "::warning::Backup standby deploy ${BACKUP_OUTCOME}. Production is unaffected."
-          fi
-          {
-            echo "### Backend Backup (Oracle Standby)"
-            echo ""
-            echo "| Field | Value |"
-            echo "| --- | --- |"
-            echo "| SHA | \`${SHA}\` |"
-            echo "| Status | ${STATUS} |"
           } >> "$GITHUB_STEP_SUMMARY"
