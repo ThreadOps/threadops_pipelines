@@ -1,0 +1,161 @@
+name: 1_Backup_Deploy_Direct
+
+run-name: Backup-only deploy (${{ inputs.ref || 'same as production' }})
+
+# Updates only the Oracle standby backup. Production (Coolify, the :production tag) is never touched.
+# The backup shares the production database and runs Flyway when it starts, so a commit with database
+# migrations production does not have yet is refused: deploy production first.
+on:
+  workflow_dispatch:
+    inputs:
+      ref:
+        description: 'Commit SHA, tag or branch. Leave empty to match what production runs'
+        required: false
+        default: ''
+      restart:
+        description: 'Restart the backup even if it already runs this version'
+        type: boolean
+        default: false
+
+jobs:
+  deploy_backup_only:
+    name: 🛟 Update Backup Only
+    runs-on: ubuntu-latest
+    timeout-minutes: 55
+    # Same lock as the production deploys, so the two never touch the backup at once.
+    concurrency:
+      group: backend-production
+      cancel-in-progress: false
+    environment:
+      name: production-direct
+    permissions:
+      contents: read
+      packages: read
+    env:
+      BACKEND_REPO: ghcr.io/threadops/threadops-backend
+      REF: ${{ inputs.ref }}
+      HOST: ${{ secrets.BACKUP_SERVER_HOST }}
+    steps:
+      - name: Check backup secrets
+        run: |
+          if [ -z "$HOST" ]; then
+            echo "::error::BACKUP_SERVER_HOST is not set on environment 'production-direct'."
+            exit 1
+          fi
+
+      - name: Checkout Code
+        if: inputs.ref != ''
+        uses: actions/checkout@v4
+        with:
+          repository: ThreadOps/threadops
+          token: ${{ secrets.PRIVATE_REPO_TOKEN }}
+          fetch-depth: 0
+          path: app
+
+      - name: Log in to GHCR
+        uses: docker/login-action@v3
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+
+      - name: Get the backend build
+        id: build
+        run: |
+          extract() {
+            cid=$(docker create "$1")
+            docker cp "${cid}:/app/app.jar" "$2"
+            docker rm "$cid" > /dev/null
+          }
+          docker pull --quiet "${BACKEND_REPO}:production"
+          extract "${BACKEND_REPO}:production" production.jar
+
+          if [ -z "$REF" ]; then
+            cp production.jar app.jar
+            echo "version=same as production" >> "$GITHUB_OUTPUT"
+            exit 0
+          fi
+
+          if ! SHA=$(git -C app rev-parse --verify --quiet "origin/${REF}^{commit}") \
+            && ! SHA=$(git -C app rev-parse --verify --quiet "${REF}^{commit}"); then
+            echo "::error::No branch, tag or commit named '${REF}' in ThreadOps/threadops."
+            exit 1
+          fi
+          if docker pull --quiet "${BACKEND_REPO}:${SHA}"; then
+            IMAGE="${BACKEND_REPO}:${SHA}"
+          else
+            echo "No image for ${SHA} yet; building it here."
+            git -C app checkout --quiet --detach "$SHA"
+            IMAGE="threadops-backend:backup-only"
+            docker build --target runtime --tag "$IMAGE" app/backend
+          fi
+          extract "$IMAGE" app.jar
+          echo "version=${SHA}" >> "$GITHUB_OUTPUT"
+
+      - name: Refuse migrations production does not have
+        run: |
+          migrations() { unzip -Z1 "$1" | grep '^BOOT-INF/classes/db/migration/.*\.sql$' | LC_ALL=C sort; }
+          migrations production.jar > production.txt
+          migrations app.jar > app.txt
+          if [ ! -s production.txt ] || [ ! -s app.txt ]; then
+            echo "::error::Could not read the database migrations from the builds. Backup not touched."
+            exit 1
+          fi
+          new=$(LC_ALL=C comm -13 production.txt app.txt)
+          if [ -n "$new" ]; then
+            echo "$new"
+            echo "::error::This commit changes the shared production database. Deploy production first (1_Backend_Deploy_Prod_Direct updates the backup too). Backup not touched."
+            exit 1
+          fi
+          echo "No new database migrations; safe for the backup."
+
+      - name: Deploy JAR and verify health on Backup Standby Server
+        id: backup
+        timeout-minutes: 35
+        env:
+          SSH_KEY: ${{ secrets.OCI_SSH_KEY }}
+          RESTART: ${{ inputs.restart }}
+        run: |
+          mkdir -p ~/.ssh
+          printf '%s\n' "$SSH_KEY" > ~/.ssh/id_rsa
+          chmod 600 ~/.ssh/id_rsa
+          scp -o StrictHostKeyChecking=no ./app.jar "ubuntu@${HOST}":/home/ubuntu/threadops/app.jar
+          # shellcheck disable=SC2029 # RESTART is a boolean input, meant to expand here
+          ssh -o StrictHostKeyChecking=no -o ServerAliveInterval=15 -o ServerAliveCountMax=8 "ubuntu@${HOST}" "RESTART=${RESTART};"'
+            set -e
+            cd /home/ubuntu/threadops
+            if [ "$RESTART" = "true" ]; then
+              sudo docker compose up -d --build --force-recreate backend
+            fi
+            sudo docker compose up -d --build
+            echo "Waiting for backup backend to report healthy..."
+            elapsed=0
+            until sudo docker exec threadops-caddy wget -qO- http://backend:8080/actuator/health 2>/dev/null | grep -q "UP"; do
+              if [ $elapsed -ge 1800 ]; then
+                echo "::error::Backup backend did not report UP within 1800s."
+                free -m
+                sudo docker logs --tail 50 threadops-backend
+                exit 1
+              fi
+              sleep 10
+              elapsed=$((elapsed + 10))
+              echo "  still starting... ${elapsed}s"
+            done
+            echo "Backup backend is healthy after ${elapsed}s."
+          '
+
+      - name: Summary
+        if: always()
+        env:
+          VERSION: ${{ steps.build.outputs.version }}
+          OUTCOME: ${{ steps.backup.outcome }}
+        run: |
+          {
+            echo "### Backup-only deploy (Oracle Standby)"
+            echo ""
+            echo "| Field | Value |"
+            echo "| --- | --- |"
+            echo "| Version | \`${VERSION:-not resolved}\` |"
+            echo "| Backup update | ${OUTCOME} |"
+            echo "| Production | Not touched |"
+          } >> "$GITHUB_STEP_SUMMARY"
