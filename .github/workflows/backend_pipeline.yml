@@ -456,7 +456,7 @@ jobs:
     name: 🛟 Deploy Backup
     needs: [find_latest_version, deploy_production]
     runs-on: ubuntu-latest
-    timeout-minutes: 30
+    timeout-minutes: 40
     concurrency:
       group: backend-backup
       cancel-in-progress: false
@@ -494,7 +494,7 @@ jobs:
       - name: Deploy JAR and verify health on Backup Standby Server
         id: backup
         if: env.BACKUP_SERVER_HOST != ''
-        timeout-minutes: 25
+        timeout-minutes: 35
         env:
           SSH_KEY: ${{ secrets.OCI_SSH_KEY }}
           HOST: ${{ env.BACKUP_SERVER_HOST }}
@@ -510,8 +510,9 @@ jobs:
             echo "Waiting for backup backend to report healthy..."
             elapsed=0
             until sudo docker exec threadops-caddy wget -qO- http://backend:8080/actuator/health 2>/dev/null | grep -q "UP"; do
-              if [ $elapsed -ge 900 ]; then
-                echo "::error::Backup backend did not report UP within 900s."
+              if [ $elapsed -ge 1800 ]; then
+                echo "::error::Backup backend did not report UP within 1800s."
+                free -m
                 sudo docker logs --tail 50 threadops-backend
                 exit 1
               fi
